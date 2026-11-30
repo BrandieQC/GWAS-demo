@@ -11,6 +11,8 @@ knitr::opts_chunk$set(echo = TRUE)
 # Traditional GWAS for July 11
 When plants first shot up in height in the field
 
+Note: this is only on plants that were planted in 2025, so biennials from 2024 are not included 
+
 ## Load libraries
 
 ```{r, eval=TRUE, message=FALSE}
@@ -59,15 +61,7 @@ PCs <- read_table(
 size <- read_csv(here("GWAS-traditional", "data", "WL2_2025_Size-Merged.csv"))
 head(size)
 
-# pick a single date to work on, for now
-size_2025_06_09 <- size %>% 
-  filter(survey_date == "2025-06-09", Unique.ID %in% rownames(geno$markers)) %>%
-  arrange(match(Unique.ID, rownames(geno$markers))) # ensure order matches genotype.
-                                                    # Not sure that this matters but can't hurt...
-
-head(size_2025_06_09)
-
-# pick a different date (when plants shot up in height in the field)
+# pick a specific date (when plants shot up in height in the field)
 size_2025_07_11 <- size %>% 
   filter(survey_date == "2025-07-11", Unique.ID %in% rownames(geno$markers)) %>%
   arrange(match(Unique.ID, rownames(geno$markers))) # ensure order matches genotype.
@@ -86,10 +80,14 @@ dim(PC_size)
 head(PC_size)
 ```
 
-First a histogram of our trait.
+First a histogram of our traits.
 ```{r}
 PC_size %>%
   ggplot(aes(x = height.cm)) +
+  geom_histogram()
+
+PC_size %>%
+  ggplot(aes(x = overhd.diam)) +
   geom_histogram()
 ```
 skewed.  log transform?
@@ -97,6 +95,11 @@ skewed.  log transform?
 ```{r}
 PC_size %>%
   ggplot(aes(x = height.cm)) +
+  geom_histogram() +
+  scale_x_log10()
+
+PC_size %>%
+  ggplot(aes(x = overhd.diam)) +
   geom_histogram() +
   scale_x_log10()
 ```
@@ -107,8 +110,13 @@ PC_size %>%
   ggplot(aes(x=PC1, y=PC2, color = log2(height.cm))) +
     geom_point() +
     scale_color_viridis_c()
+
+PC_size %>%
+  ggplot(aes(x=PC1, y=PC2, color = log2(overhd.diam))) +
+    geom_point() +
+    scale_color_viridis_c()
 ```
-Some structure associated with trait.
+Some structure associated with height less so with overhead diameter 
 
 ## GWAS
 
@@ -118,7 +126,8 @@ We need to bring the genetic and phenotypic data together into one gData object 
 # need slight modification to the pheno tibble before combining
 size_2025_07_11_pheno <- size_2025_07_11 %>% 
   select(genotype = Unique.ID, height.cm, overhd.diam, overhd.perp, herbv.scale, leaf.number) %>% #make sure the column name for plant ID matches between the pheno and geno data set
-  mutate(l2.height.cm = log2(height.cm))
+  mutate(l2.height.cm = log2(height.cm),
+         l2.overhd.diam=log2(overhd.diam))
 
 # confirm order
 all(size_2025_07_11_pheno$genotype == rownames(geno$markers))
@@ -166,7 +175,7 @@ nullmat <- matrix(0, ncol=nrow(PCs),nrow=nrow(PCs), dimnames = list(PCs$Unique.I
 # run the GWAS
 ## 5 minutes
 system.time(gwas.noCorrection <- runSingleTraitGwas(gData = geno_pheno,
-                                       traits = "l2.height.cm", #could give it multiple traits and it would test each one at a time 
+                                       traits = c("l2.height.cm", "l2.overhd.diam"), #could give it multiple traits and it would test each one at a time 
                                        kin = nullmat) #override kinship matrix with the null one 
 )
 ```
@@ -179,11 +188,13 @@ summary(gwas.noCorrection)
 
 We can look at the Q-Q plot with:
 ```{r}
-plot(gwas.noCorrection, plotType = "qq")
+plot(gwas.noCorrection, plotType = "qq", trait="l2.height.cm")
+plot(gwas.noCorrection, plotType = "qq", trait="l2.overhd.diam")
 ```
 And a Manhattan plot with:
 ```{r}
-plot(gwas.noCorrection, plotType = "manhattan")
+plot(gwas.noCorrection, plotType = "manhattan", trait="l2.height.cm")
+plot(gwas.noCorrection, plotType = "manhattan", trait="l2.overhd.diam")
 ```
 In the Manhattan plot, each dot is a SNP.  SNPs in red are above the significance threshold. If you see a lot of red, then that means that many, many SNPs were significant.
 
@@ -195,7 +206,7 @@ Let's see if things improve if we correct for population structure.  One methods
 # run the GWAS
 system.time(
 gwas.PCA <- runSingleTraitGwas(gData = geno_pheno,
-                               traits = "l2.height.cm",
+                               traits = c("l2.height.cm", "l2.overhd.diam"),
                                kin = nullmat,
                                covar = c("PC1", "PC2", "PC3", "PC4", "PC5")
             )
@@ -206,14 +217,16 @@ Again, you can summarize and plot with:
 ```{r}
 summary(gwas.PCA)
 
-plot(gwas.PCA, plotType = "qq")
+plot(gwas.PCA, plotType = "qq", trait="l2.height.cm")
+plot(gwas.PCA, plotType = "qq", trait="l2.overhd.diam")
 
-plot(gwas.PCA, plotType = "manhattan")
+plot(gwas.PCA, plotType = "manhattan", trait="l2.height.cm")
+plot(gwas.PCA, plotType = "manhattan", trait="l2.overhd.diam")
 
 saveRDS(gwas.PCA, file = here("GWAS-traditional", "output", "l2.height.2025.07.11.gwas.pca.Rds"))
 ```
 Notice that at the centromeres of each chromosome, there is a drop in SNPs with association to the phenotype 
-- maybe the SNP density is lower near the centromeres 
+- maybe the SNP density is lower near the centromeres?
 
 Goal = try to get genomic control inflation factor close to or equal to 1 
 
@@ -225,7 +238,7 @@ An alternative strategy for population structure correction is to use a kinship 
 # run the GWAS
 system.time(
 gwas.K <- runSingleTraitGwas(gData = geno_pheno,
-                             traits = "l2.height.cm",
+                             traits = c("l2.height.cm", "l2.overhd.diam"),
                              GLSMethod = "multi") # Use LOCO kinship matrices
 )
 ```
@@ -233,9 +246,11 @@ gwas.K <- runSingleTraitGwas(gData = geno_pheno,
 ```{r}
 summary(gwas.K)
 
-plot(gwas.K, plotType = "qq", ggtitle = "Height--Kinship Correction")
+plot(gwas.K, plotType = "qq", trait="l2.height.cm", ggtitle = "Height--Kinship Correction")
+plot(gwas.K, plotType = "qq", trait="l2.overhd.diam", ggtitle = "OverHdDiam--Kinship Correction")
 
-plot(gwas.K, plotType = "manhattan", ggtitle = "Height--Kinship Correction")
+plot(gwas.K, plotType = "manhattan", trait="l2.height.cm", ggtitle = "Height--Kinship Correction")
+plot(gwas.K, plotType = "manhattan", trait="l2.overhd.diam", ggtitle = "OverHdDiam--Kinship Correction")
 ```
 
 ### Kinship Matrix + PCA
@@ -244,7 +259,7 @@ plot(gwas.K, plotType = "manhattan", ggtitle = "Height--Kinship Correction")
 # run the GWAS
 system.time(
   gwas.K.pca <- runSingleTraitGwas(gData = geno_pheno,
-                             traits = "l2.height.cm",
+                             traits = c("l2.height.cm", "l2.overhd.diam"),
                              covar = c("PC1", "PC2", "PC3", "PC4", "PC5"),
                              GLSMethod = "multi")
   
@@ -254,9 +269,13 @@ system.time(
 ```{r}
 summary(gwas.K.pca)
 
-plot(gwas.K.pca, plotType = "qq", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca, plotType = "qq", trait="l2.height.cm", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca, plotType = "qq", trait="l2.overhd.diam", ggtitle = "OverHdDiam--Kinship + PCA Correction")
 
-plot(gwas.K.pca, plotType = "manhattan", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca, plotType = "manhattan", trait="l2.height.cm", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca, plotType = "manhattan", trait="l2.overhd.diam", ggtitle = "OverhdDiam--Kinship + PCA Correction")
+
+saveRDS(gwas.K.pca, file = here("GWAS-traditional", "output", "l2.height.2025.07.11.gwas.k.pca.Rds"))
 ```
 
 ### Kinship Matrix + PCA + bed
@@ -264,7 +283,7 @@ plot(gwas.K.pca, plotType = "manhattan", ggtitle = "Height--Kinship + PCA Correc
 # run the GWAS
 system.time(
   gwas.K.pca.bed <- runSingleTraitGwas(gData = geno_pheno,
-                             traits = "l2.height.cm",
+                             traits = c("l2.height.cm", "l2.overhd.diam"),
                              covar = c("bed", "PC1", "PC2", "PC3", "PC4", "PC5"),
                              GLSMethod = "multi")
   )
@@ -273,9 +292,11 @@ system.time(
 ```{r}
 summary(gwas.K.pca.bed)
 
-plot(gwas.K.pca.bed, plotType = "qq", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca.bed, plotType = "qq",trait="l2.height.cm", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca.bed, plotType = "qq",trait="l2.overhd.diam", ggtitle = "OverhdDiam--Kinship + PCA Correction")
 
-plot(gwas.K.pca.bed, plotType = "manhattan", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca.bed, plotType = "manhattan", trait="l2.height.cm", ggtitle = "Height--Kinship + PCA Correction")
+plot(gwas.K.pca.bed, plotType = "manhattan", trait="l2.overhd.diam", ggtitle = "OverhdDiam--Kinship + PCA Correction")
 ```
 
 
@@ -284,6 +305,17 @@ plot(gwas.K.pca.bed, plotType = "manhattan", ggtitle = "Height--Kinship + PCA Co
 ```{r}
 sigSnps <- gwas.PCA$signSnp[[1]]
 sigSnps
+
+sigsnps2 <- gwas.K$signSnp[[1]]
+sigsnps2
+
+sigsnps3 <- gwas.K.pca$signSnp[[1]]
+sigsnps3
+
+sigsnps4 <- gwas.K.pca.bed$signSnp[[1]]
+sigsnps4
+
+#Chr07:6583548 SNP shows up in all runs 
 ```
 In this table, some of the column names should be obvious. Here are some of the others:
 
@@ -294,9 +326,4 @@ In this table, some of the column names should be obvious. Here are some of the 
 * LOD: -log10(P) (which isn't a true LOD score...)
 * propSnpVar: of the total variance in the trait, what proportion is "explained" by this SNP
 
-## are these SNPs near a gene?
-
-```{r}
-annotation <- read_csv("/analyzed_data/GWAS_workshop/data/S_tort_YO1_2-1_Hap1_annotated.csv.gz")
-```
 
