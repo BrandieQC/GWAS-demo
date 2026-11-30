@@ -1,0 +1,220 @@
+---
+title: "GWAS with low-pass data: three ways to handle structure"
+output: html_document
+---
+
+Need to finish updating this with files subsetted to F2s
+
+```{r knitr-options, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4)
+```
+
+Prep height data to only be for F2s
+```{r}
+METADATA    <- "./data/metadata_combined.tsv"
+
+all_size <- read_csv("../GWAS-traditional/data/WL2_2025_Size-Merged.csv")
+size_2025_07_11 <- all_size |> 
+  filter(survey_date == "2025-07-11") |> 
+  mutate(Unique.ID=as.numeric(Unique.ID)) #convert to numeric to match metadata
+
+metadata <- read_tsv(METADATA) |> filter(Type=="F2") #filter to F2s to match the covariance matrix 
+
+metadata_height_07_11 <- metadata |> 
+  left_join(size_2025_07_11) |> #merge to only keep 2025 F2s
+  select(height.cm) |> #keep only height
+  mutate(height.cm=if_else(is.na(height.cm), "-999", as.character(height.cm)))
+write_tsv(metadata_height_07_11, "./data/height_07.11_F2s.txt", col_names = FALSE)
+
+#check the order of rows
+F2_plant_order <- read_tsv("/analyzed_data/GWAS_workshop/data/F2_order.txt") #order from ANGSD
+identical(metadata_height_07_11$Unique.ID, F2_plant_order$Unique.ID)
+```
+
+
+Run the chunks in order. Set your paths and trait in the next chunk, run it, then run everything below it.
+
+```{r settings}
+WORKDIR     <- "./" # Set this to your working directory, and ideally put the full path
+ANGSD       <- "/analyzed_data/GWAS_workshop/angsd/angsd" #for running GWAS on gentoype likelihoods produced by previous ANGSD step
+BEAGLE      <- "/analyzed_data/GWAS_workshop/data/WL2_2025_F2_combined.beagle.gz" #output of ANGSD (estimated genotype likelihoods)
+FAI         <- "/analyzed_data/GWAS_workshop/data/YO_2_1.fa.fai"
+PCANGSD_COV <- "/analyzed_data/GWAS_workshop/data/WL2_2025_F2.cov"      # plant x plant covariance from PCAngsd
+PHENO       <- "./data/height_07.11_F2s.txt"        # one value per plant, beagle order, -999 = missing - BQC switched this to 7/11 to match her traditional GWAS
+TRAIT       <- "height"
+OUTDIR      <- "gwas"
+N_PC        <- 10 #number of PCs
+THREADS     <- 8
+CHROMS      <- NULL                       # NULL = all chromosomes in the results
+RUN_ANGSD   <- FALSE                      # TRUE to run ANGSD, FALSE to only print the commands
+#METADATA    <- "./data/metadata_combined.tsv" 
+
+setwd(WORKDIR)
+source("gwas_helpers.R")
+dir.create(OUTDIR, showWarnings = FALSE, recursive = TRUE)
+library(ggrepel)
+```
+
+# Three runs
+
+We test one trait at every SNP with the ANGSD latent genotype model. The three runs differ only in how they treat population structure.
+
+1. No correction.
+2. The top PCs as covariates.
+3. The PCs as covariates, and the trait replaced by its residual from a mixed model with the PCAngsd relatedness matrix (rrBLUP).
+
+Run 2 stays inflated on our data (lambda about 2), which is why run 3 is there. A stronger correction can also remove real signal, so we look at the QQ and Manhattan plots for all three.
+
+# Inputs
+
+The phenotype and the covariance matrix must list plants in the same order as the beagle file. The check below only compares counts, so also compare IDs yourself.
+
+**BQC - need refresh from Rishav about what this code chunk is doing. 
+```{r inputs}
+y <- as.numeric(readLines(PHENO))
+y[y == -999] <- NA
+
+C   <- unname(as.matrix(read.table(PCANGSD_COV)))
+eig <- eigen(C)
+eigenval <- eig$values
+eigenvec <- eig$vectors
+paste0("PC",1:ncol(eigenvec)) -> colnames(eigenvec)
+
+pca.res = data.frame(metadata, eigenvec[,1:10]) #this is where the number of rows is compared between the metadata and the covariance matrix 
+
+pop_summary = pca.res |>
+group_by(Type, pop.id) |>
+summarize(across(starts_with("PC"), mean, na.rm = TRUE))
+
+pve = data.frame(PC = 1:ncol(eigenvec), pve = eigenval/sum(eigenval)*100) #percentage calcs from eigenvalues 
+
+```
+
+Let's plot the PCA
+
+```{r}
+
+pca.res |>
+ggplot(aes(PC1, PC2, label = pop.id)) +
+geom_point(size = 3, alpha = 0.5) +
+geom_text_repel(data = pop_summary, aes(x = PC1, y = PC2, label = pop.id), fontface = "bold", size = 3,
+nudge_x = 0.0025, nudge_y = 0.0025) +
+scale_colour_discrete(guide="none")+
+theme_minimal()+
+theme(panel.background = element_rect(fill = "white")) +
+labs(x = paste0("PC1 (", signif(pve$pve[1], 2), "%)"), y = paste0("PC2 (", signif(pve$pve[2], 2), "%)"),
+title = "PCA WL2 2025 - F2s")
+
+```
+
+We rank-transform the trait to a normal distribution so a few extreme plants cannot drive a hit. PCs are scaled to mean 0 and sd 1.
+
+This is for quick runs to find associations, if you find hits, will need to go back and find effect sizes 
+
+```{r prepare}
+ok <- !is.na(y)
+y_int     <- rep(NA_real_, length(y))
+y_int[ok] <- qnorm((rank(y[ok]) - 0.5) / sum(ok))
+
+pcs <- scale(eig$vectors[, 1:N_PC])
+
+write_pheno(y_int, file.path(OUTDIR, paste0(TRAIT, "_int.txt")))
+write.table(round(pcs, 6), file.path(OUTDIR, paste0("pcs", N_PC, ".txt")), row.names = FALSE, col.names = FALSE)
+
+hist(y, breaks = 30, main = TRAIT, xlab = TRAIT)
+hist(y_int, breaks = 30, main = TRAIT, xlab = TRAIT)
+```
+
+# rrBLUP residual
+
+The model is y = Xb + u + e. 
+X is an intercept plus the PCs
+u is a random effect with covariance Vu * K, where K is the PCAngsd matrix 
+e is noise with variance Ve. We keep e as the new phenotype. 
+A small value on the diagonal of K keeps it invertible.
+
+```{r rrblup}
+X <- cbind(1, pcs)[ok, ] #x = PCs, #ok = data without NAs
+K <- C[ok, ok] + diag(1e-6, sum(ok)) #relatedness matrix 
+
+
+fit <- rrBLUP::mixed.solve(y_int[ok], X = X, K = K) #y_int = height 
+res <- y_int[ok] - as.numeric(X %*% as.numeric(fit$beta)) - as.numeric(fit$u) #trait minus the effect of the PCs and relatedness matrix
+stopifnot(all(is.finite(res))) 
+
+y_resid     <- rep(NA_real_, length(y))
+y_resid[ok] <- as.numeric(scale(res))
+write_pheno(y_resid, file.path(OUTDIR, paste0(TRAIT, "_rrblup_resid.txt")))
+
+c(Vu = fit$Vu, Ve = fit$Ve, share_relatedness = fit$Vu / (fit$Vu + fit$Ve)) #narrow sense heritability of the ranks (not the raw height)
+```
+
+`share_relatedness` is the part of the trait variance that follows relatedness after the PCs. Run 3 cannot map that part. The PC covariates stay in run 3 so the main ancestry axes are removed from the genotype side too.
+
+# ANGSD GWAS
+This takes in the genotype likelihoods from the ANGSD genotyping code (instead of hard genotype calls of 0, 1, 2)
+
+`-doAsso 4` is the latent genotype model. `-minHigh` and `-minCount` drop sites with too few informative plants or too few minor alleles. With `RUN_ANGSD <- FALSE` this only prints the three commands.
+
+```{r angsd}
+pheno_int <- file.path(OUTDIR, paste0(TRAIT, "_int.txt"))
+pheno_res <- file.path(OUTDIR, paste0(TRAIT, "_rrblup_resid.txt"))
+pc_file   <- file.path(OUTDIR, paste0("pcs", N_PC, ".txt"))
+
+out <- c(`No correction` = file.path(OUTDIR, paste0(TRAIT, "_run1_nocov")),
+         `PCs`          = file.path(OUTDIR, paste0(TRAIT, "_run2_pcs")),
+         `rrBLUP`       = file.path(OUTDIR, paste0(TRAIT, "_run3_rrblup")))
+
+asso <- function(pheno, out, cov = "") {
+  paste(ANGSD, "-doMaf 4 -beagle", BEAGLE, "-fai", FAI, "-yQuant", pheno, cov,
+        "-doAsso 4 -minHigh 10 -minCount 10 -P", THREADS, "-out", out)
+}
+
+cat(asso(pheno_int, out[1]),
+    asso(pheno_int, out[2], paste("-cov", pc_file)),
+    asso(pheno_res, out[3], paste("-cov", pc_file)),
+    sep = "\n\n")
+
+files <- paste0(out, ".lrt0.gz")
+names(files) <- names(out)
+
+#to run this copy and paste the below code into the terminal 
+```
+
+# Results
+
+```{r read}
+stopifnot("Result files missing. Set RUN_ANGSD <- TRUE, run the settings chunk, then the ANGSD chunk." = all(file.exists(files)))
+runs   <- map(files, read_lrt)
+chroms <- if (is.null(CHROMS)) unique(runs[[1]]$chr) else CHROMS
+lay    <- chr_layout(FAI, chroms)
+
+tibble(run = names(runs), sites = map_int(runs, nrow), lambda = round(map_dbl(runs, lambda_gc), 2),
+       threshold = round(bonferroni(sites), 2), sites_above = map_int(runs, ~ sum(.x$logp >= bonferroni(nrow(.x)))))
+```
+BQC - why does the number of sites go down?
+
+Lambda is the median test statistic divided by its value under no association. 1 means calibrated. `sites_above` counts sites past the Bonferroni line.
+
+```{r qq, fig.width = 5, fig.height = 5}
+iwalk(runs, function(d, nm) {
+  p <- plot_qq(runs[nm]) +
+    ggtitle(sprintf("%s: lambda = %.2f", nm, lambda_gc(d))) +
+    theme(legend.position = "none")
+  ggsave(file.path(OUTDIR, paste0(TRAIT, "_qq_", gsub(" ", "_", nm), ".png")), p, width = 5, height = 5, dpi = 100)
+  #print(p)
+})
+```
+
+A calibrated run follows the diagonal and lifts off only at the far right. A run that lifts off early is inflated everywhere.
+
+```{r manhattan, fig.width = 10, fig.height = 4}
+iwalk(runs, function(d, nm) {
+  p <- plot_manhattan(d, lay, title = nm)
+  ggsave(file.path(OUTDIR, paste0(TRAIT, "_manhattan_", gsub(" ", "_", nm), ".png")), p, width = 10, height = 4, dpi = 200)
+  #print(p)
+})
+```
+The red line is Bonferroni at 5%. A peak that holds in all three runs does not depend on how structure was handled. A peak that is only in run 1 is ancestry. A peak that is in run 2 and gone in run 3 could be fine-scale structure, or real signal absorbed by the mixed model. Check how much of the trait the PCs and relatedness explain before deciding which.
+
+Both runs 2 and 3 found 1 sig SNP on chromosome 6 - not chromosome 7 as in the traditional GWAS!!
