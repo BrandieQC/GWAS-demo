@@ -10,19 +10,19 @@ knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 8, fig.heigh
 Run the chunks in order. Set your paths and trait in the next chunk, run it, then run everything below it.
 
 ```{r settings}
-WORKDIR     <- "" # Set this to your working directory, and ideally put the full path
+WORKDIR     <- "./" # Set this to your working directory, and ideally put the full path
 ANGSD       <- "/analyzed_data/GWAS_workshop/angsd/angsd"
 BEAGLE      <- "/analyzed_data/GWAS_workshop/data/WL2_2025_Stor_combined.beagle.gz"
 FAI         <- "/analyzed_data/GWAS_workshop/data/YO_2_1.fa.fai"
 PCANGSD_COV <- "./data/WL2_2025.cov"      # plant x plant covariance from PCAngsd
-PHENO       <- "data/height.txt"                  # one value per plant, beagle order, -999 = missing
+PHENO       <- "./data/height.txt"        # one value per plant, beagle order, -999 = missing - using an August height here (when height seemed to peak)
 TRAIT       <- "height"
 OUTDIR      <- "gwas"
-N_PC        <- 10
+N_PC        <- 10 #number of PCs
 THREADS     <- 8
-CHROMS      <- NULL                               # NULL = all chromosomes in the results
-RUN_ANGSD   <- FALSE                              # TRUE to run ANGSD, FALSE to only print the commands
-METADATA    <- "data/metadata_combined.tsv" 
+CHROMS      <- NULL                       # NULL = all chromosomes in the results
+RUN_ANGSD   <- FALSE                      # TRUE to run ANGSD, FALSE to only print the commands
+METADATA    <- "./data/metadata_combined.tsv" 
 
 setwd(WORKDIR)
 source("gwas_helpers.R")
@@ -61,7 +61,7 @@ pop_summary = pca.res |>
 group_by(Type, pop.id) |>
 summarize(across(starts_with("PC"), mean, na.rm = TRUE))
 
-pve = data.frame(PC = 1:ncol(eigenvec), pve = eigenval/sum(eigenval)*100)
+pve = data.frame(PC = 1:ncol(eigenvec), pve = eigenval/sum(eigenval)*100) #percentage calcs from eigenvalues 
 
 ```
 
@@ -83,6 +83,8 @@ title = "PCA WL2 2025")
 ```
 
 We rank-transform the trait to a normal distribution so a few extreme plants cannot drive a hit. PCs are scaled to mean 0 and sd 1.
+
+This is for quick runs to find associations, if you find hits, will need to go back and find effect sizes 
 
 ```{r prepare}
 ok <- !is.na(y)
@@ -109,28 +111,32 @@ geom_boxplot(outlier.shape = NA) +
 geom_jitter(width = 0.1) +
 theme_minimal()
 ```
+
 # rrBLUP residual
 
 The model is y = Xb + u + e. X is an intercept plus the PCs, u is a random effect with covariance Vu * K, where K is the PCAngsd matrix, and e is noise with variance Ve. We keep e as the new phenotype. A small value on the diagonal of K keeps it invertible.
 
 ```{r rrblup}
-X <- cbind(1, pcs)[ok, ]
-K <- C[ok, ok] + diag(1e-6, sum(ok))
+X <- cbind(1, pcs)[ok, ] #x = PCs, #ok = data without NAs
+K <- C[ok, ok] + diag(1e-6, sum(ok)) #relatedness matrix 
 
-fit <- rrBLUP::mixed.solve(y_int[ok], X = X, K = K)
+
+fit <- rrBLUP::mixed.solve(y_int[ok], X = X, K = K) #y_int = height 
 res <- y_int[ok] - as.numeric(X %*% as.numeric(fit$beta)) - as.numeric(fit$u)
-stopifnot(all(is.finite(res)))
+stopifnot(all(is.finite(res))) #trait minus the effect of the PCs and relatedness matrix
 
 y_resid     <- rep(NA_real_, length(y))
 y_resid[ok] <- as.numeric(scale(res))
 write_pheno(y_resid, file.path(OUTDIR, paste0(TRAIT, "_rrblup_resid.txt")))
 
-c(Vu = fit$Vu, Ve = fit$Ve, share_relatedness = fit$Vu / (fit$Vu + fit$Ve))
+c(Vu = fit$Vu, Ve = fit$Ve, share_relatedness = fit$Vu / (fit$Vu + fit$Ve)) #narrow sense heritability of the ranks (not the raw height)
 ```
 
 `share_relatedness` is the part of the trait variance that follows relatedness after the PCs. Run 3 cannot map that part. The PC covariates stay in run 3 so the main ancestry axes are removed from the genotype side too.
 
 Also create another phenotype file for just the F2s. Simply set the phenotype to -999 for all other types
+
+Skip this since this still includes data from ANGSD that considers non-F2s
 
 ```{r}
 f2 = metadata$Type == "F2"
@@ -150,7 +156,8 @@ write_pheno(y_resid_f2, file.path(OUTDIR, paste0(TRAIT, "_rrblup_resid_f2.txt"))
 
 ```
 
-# ANGSD
+# ANGSD GWAS
+This takes in the genotype likelihoods from the ANGSD genotyping code (instead of hard genotype calls of 0, 1, 2)
 
 `-doAsso 4` is the latent genotype model. `-minHigh` and `-minCount` drop sites with too few informative plants or too few minor alleles. With `RUN_ANGSD <- FALSE` this only prints the three commands.
 
@@ -175,6 +182,8 @@ cat(asso(pheno_int, out[1]),
 
 files <- paste0(out, ".lrt0.gz")
 names(files) <- names(out)
+
+#to run this copy and paste the below code into the terminal 
 ```
 
 # Results
