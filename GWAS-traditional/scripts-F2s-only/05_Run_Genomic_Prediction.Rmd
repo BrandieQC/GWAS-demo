@@ -13,7 +13,7 @@ intercept.
 
 The saved marker matrix contains over a million SNPs. This analysis can take a
 long time and needs several GB of memory. Both genomic kernels are computed
-in SNP blocks, and folds are run sequentially.
+in SNP blocks; cross-validation folds can run in parallel.
 
 ## Load libraries and data
 
@@ -96,9 +96,21 @@ cat("SNPs in analysis: ", length(genomic_columns))
 
 ## Analysis settings
 
+`cv_workers` controls how many folds run at once. Start with four on a
+machine with sufficient free memory, or set it to `1` for sequential execution.
+Each worker needs additional memory for its SNP blocks and model calculations.
+Parallel execution uses forked processes and requires Linux or macOS; on
+Windows, use `cv_workers = 1`. Forking can be unsafe in some R GUI or
+multithreaded environments; if needed, run the document using `Rscript`.
+
+To avoid each worker also using multiple BLAS threads, set
+`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, and `MKL_NUM_THREADS=1` **before
+starting R**. These variables depend on the BLAS library in use.
+
 ```{r}
 settings <- list(seed = 20261130, folds = 5, repeats = 3,
-                 n_pc = 5, block_size = 4000, snp_set = snp_set)
+                 n_pc = 5, block_size = 4000, snp_set = snp_set,
+                 cv_workers = 4)
 ```
 
 ```{r}
@@ -524,14 +536,50 @@ fold_jobs <- splits %>% distinct(scheme, repetition, fold)
 ```
 
 ```{r}
-predictions <- bind_rows(lapply(seq_len(nrow(fold_jobs)), function(i) {
-  job <- fold_jobs[i, ]
-  message("Running ", job$scheme, " repetition ", job$repetition,
-          ", fold ", job$fold, " of ", settings$folds)
-  split <- splits %>% filter(scheme == job$scheme, repetition == job$repetition)
-  split$test_fold <- job$fold
-  run_fold(split, plants, markers, is_pca_snp, settings, genomic_columns)
-}))
+run_cross_validation <- function(fold_jobs, splits, plants, markers, is_pca_snp,
+                                 settings, genomic_columns) {
+  workers <- settings$cv_workers
+  if (length(workers) != 1L || !is.numeric(workers) || is.na(workers) ||
+      !is.finite(workers) || workers < 1 || workers != floor(workers)) {
+    stop("cv_workers must be a positive whole number.")
+  }
+  if (nrow(fold_jobs) == 0) stop("No cross-validation folds to run.")
+  workers <- min(workers, nrow(fold_jobs))
+  if (workers > 1 && .Platform$OS.type == "windows") {
+    stop("Parallel folds require Linux or macOS; set cv_workers = 1 on Windows.")
+  }
+
+  run_job <- function(i) {
+    job <- fold_jobs[i, ]
+    message("Running ", job$scheme, " repetition ", job$repetition,
+            ", fold ", job$fold, " of ", settings$folds)
+    split <- splits %>% filter(scheme == job$scheme, repetition == job$repetition)
+    split$test_fold <- job$fold
+    run_fold(split, plants, markers, is_pca_snp, settings, genomic_columns)
+  }
+  results <- if (workers == 1) {
+    lapply(seq_len(nrow(fold_jobs)), run_job)
+  } else {
+    parallel::mclapply(seq_len(nrow(fold_jobs)), run_job, mc.cores = workers,
+                       mc.preschedule = FALSE, mc.set.seed = FALSE)
+  }
+  failed <- which(vapply(results, function(x) is.null(x) || inherits(x, "try-error"),
+                         logical(1)))
+  if (length(failed) > 0) {
+    details <- vapply(failed, function(i) {
+      job <- fold_jobs[i, ]
+      reason <- if (is.null(results[[i]])) "worker returned no result" else as.character(results[[i]])
+      paste0(job$scheme, " repetition ", job$repetition, " fold ", job$fold, ": ", reason)
+    }, character(1))
+    stop("Cross-validation worker failures:\n", paste(details, collapse = "\n"))
+  }
+  bind_rows(results)
+}
+```
+
+```{r}
+predictions <- run_cross_validation(fold_jobs, splits, plants, markers, is_pca_snp,
+                                    settings, genomic_columns)
 ```
 
 ## Compare and save results
