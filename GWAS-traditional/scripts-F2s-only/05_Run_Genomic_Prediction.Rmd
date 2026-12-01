@@ -37,7 +37,7 @@ Choose F2 plants, all crosses, or all plants. Each dataset uses its own saved
 gData object and pruned PCA SNP list.
 
 ```{r}
-dataset <- "all" # "F2", "crosses", or "all"
+dataset <- "crosses" # "F2", "crosses", or "all"
 ```
 ### SNPs subset
 Choose `pca_snps` (the default) for the strictly pruned SNPs, or `full` for
@@ -50,21 +50,21 @@ snp_set <- "pca_snps" # "pca_snps" or "full"
 
 ### Analysis settings
 
-`cv_workers` controls how many folds run at once. Start with four on a
-machine with sufficient free memory, or set it to `1` for sequential execution.
-Each worker needs additional memory for its SNP blocks and model calculations.
-Parallel execution uses forked processes and requires Linux or macOS; on
-Windows, use `cv_workers = 1`. Forking can be unsafe in some R GUI or
-multithreaded environments; if needed, run the document using `Rscript`.
-The `foreach` parallel backend uses `doParallel`, as in script 03, and is
-reset to sequential after the folds complete.
+`cv_workers` controls how many folds run at once; set it to `1` for sequential
+execution. Parallel folds use a PSOCK cluster of separate R processes, which
+avoids forking the RStudio session. Each worker receives its own copy of the
+marker matrix and needs additional memory for SNP blocks and model calculations.
+Start with two workers and increase only if enough memory and cores are free.
+The cluster is stopped after the folds complete or if an error occurs.
 
-12 workers okay for F2 and crosses, but reduce to 8 if analyzing all plants.
+it would be more memory efficient to use forked processes but that can cause problems in RStudio
+
+8 CPUs okay for F2 data set (uses 50GB RAM).  Use 5 CPU for "crosses" or "all"
 
 ```{r}
 settings <- list(seed = 20261130, folds = 5, repeats = 3,
                  n_pc = 5, block_size = 4000, snp_set = snp_set,
-                 cv_workers = 12, dataset = dataset)
+                 cv_workers = 5, dataset = dataset)
 ```
 
 ```{r}
@@ -559,25 +559,39 @@ run_cross_validation <- function(fold_jobs, splits, plants, markers, is_pca_snp,
   }
   if (nrow(fold_jobs) == 0) stop("No cross-validation folds to run.")
   workers <- min(workers, nrow(fold_jobs))
-  if (workers > 1 && .Platform$OS.type == "windows") {
-    stop("Parallel folds require Linux or macOS; set cv_workers = 1 on Windows.")
-  }
-
   run_job <- function(i) {
     job <- fold_jobs[i, ]
     message("Running ", job$scheme, " repetition ", job$repetition,
             ", fold ", job$fold, " of ", settings$folds)
-    split <- splits %>% filter(scheme == job$scheme, repetition == job$repetition)
+    split <- splits[splits$scheme == job$scheme & splits$repetition == job$repetition, ]
     split$test_fold <- job$fold
     run_fold(split, plants, markers, is_pca_snp, settings, genomic_columns)
   }
   if (workers > 1) {
-    doParallel::registerDoParallel(cores = workers)
-    on.exit(foreach::registerDoSEQ(), add = TRUE)
+    cluster <- parallel::makePSOCKcluster(workers)
+    on.exit({
+      parallel::stopCluster(cluster)
+      foreach::registerDoSEQ()
+    }, add = TRUE)
+    parallel::clusterCall(cluster, function(paths) .libPaths(paths), .libPaths())
+    worker_data <- new.env(parent = emptyenv())
+    for (name in c("fold_jobs", "splits", "plants", "markers", "is_pca_snp",
+                   "settings", "genomic_columns")) {
+      assign(name, get(name), envir = worker_data)
+    }
+    for (name in c("run_job", "run_fold", "make_pca_kernel", "make_A_kernel", "make_pcs",
+                   "predict_genomic")) {
+      fn <- get(name, mode = "function")
+      environment(fn) <- .GlobalEnv
+      assign(name, fn, envir = worker_data)
+    }
+    parallel::clusterExport(cluster, ls(worker_data), envir = worker_data)
+    doParallel::registerDoParallel(cluster)
   }
   jobs <- foreach(i = seq_len(nrow(fold_jobs)), .inorder = TRUE,
                   .errorhandling = "pass",
-                  .options.multicore = list(preschedule = FALSE, set.seed = FALSE))
+                  .packages = c("dplyr", "tibble", "rrBLUP"),
+                  .noexport = "run_job")
   results <- if (workers == 1) {
     jobs %do% run_job(i)
   } else {
