@@ -1,0 +1,396 @@
+---
+title: "F2 genomic prediction with rrBLUP"
+author: "Julin Maloof"
+date: "2026-11-30"
+output: html_document
+---
+
+We will predict log2 plant height using the F2 marker data saved by script 03.
+We compare SNPs alone, SNPs plus five population PCs, and PCs alone. All
+predictions include an intercept and are for held-out plants.
+
+The saved marker matrix contains over a million SNPs. This analysis can take a
+long time and needs several GB of memory. SNPs are processed in blocks, and
+folds are run sequentially.
+
+## Load libraries and data
+
+```{r, message=FALSE}
+library(rrBLUP)
+library(tidyverse)
+library(here)
+```
+
+```{r}
+snp_dir <- "/analyzed_data/GWAS_workshop/data/filtered_snps"
+```
+
+```{r}
+geno <- readRDS(file.path(snp_dir, "WL2_2025_F2_gdata.Rds"))
+```
+
+This object was saved before phenotypes were attached in script 03. Its LOCO
+kinship matrices are not used here.
+
+```{r}
+size <- read_csv(
+  here("GWAS-traditional", "data", "WL2_2025_Size-Merged.csv"),
+  col_types = cols(Unique.ID = col_character(), .default = col_guess()),
+  show_col_types = FALSE
+)
+```
+
+```{r}
+pca_snps <- readLines(file.path(snp_dir, "WL2_2025_F2_snps_for_kin_pca.txt"))
+```
+
+## Prepare the plants and SNPs
+
+Match by ID rather than relying on row order. Exclude plants without a positive,
+finite height; the response and all reported errors are on the log2 scale.
+
+```{r}
+markers <- geno$markers
+```
+
+```{r}
+if (!is.matrix(markers) || !is.numeric(markers) ||
+    is.null(rownames(markers)) || is.null(colnames(markers)) ||
+    anyNA(rownames(markers)) || anyNA(colnames(markers)) ||
+    any(!nzchar(rownames(markers))) || any(!nzchar(colnames(markers))) ||
+    anyDuplicated(rownames(markers)) || anyDuplicated(colnames(markers))) {
+  stop("The marker matrix must have unique, non-missing plant and SNP IDs.")
+}
+```
+
+```{r}
+survey <- size %>% filter(survey_date == "2025-06-09")
+```
+
+```{r}
+if (anyNA(survey$Unique.ID) || any(!nzchar(survey$Unique.ID)) ||
+    anyDuplicated(survey$Unique.ID)) {
+  stop("The selected survey must have one non-missing Unique.ID per plant.")
+}
+```
+
+```{r}
+input_summary <- tibble(
+  survey_plants = nrow(survey),
+  without_genotypes = sum(!survey$Unique.ID %in% rownames(markers)),
+  invalid_height = sum(survey$Unique.ID %in% rownames(markers) &
+                         (!is.finite(survey$height.cm) | survey$height.cm <= 0))
+)
+input_summary
+```
+
+```{r}
+plants <- survey %>%
+  filter(Unique.ID %in% rownames(markers), is.finite(height.cm), height.cm > 0) %>%
+  transmute(Unique.ID, cross = pop.id, observed = log2(height.cm),
+            marker_row = match(Unique.ID, rownames(markers)))
+```
+
+```{r}
+if (nrow(plants) < 10 || anyNA(plants$cross) ||
+    any(!nzchar(trimws(plants$cross)))) {
+  stop("Need at least 10 eligible plants and a pop.id cross label for each.")
+}
+```
+
+The PC SNPs are the intersection with script 03's strictly pruned SNP list;
+the prediction kernel uses all SNPs in the saved gData object.
+
+```{r}
+is_pca_snp <- colnames(markers) %in% pca_snps
+```
+
+```{r}
+if (sum(is_pca_snp) < 5) stop("Too few PCA SNPs found in the marker matrix.")
+```
+
+## Set up cross-validation
+
+Random five-fold CV, repeated three times, estimates prediction for plants
+similar to those sampled. Grouped five-fold CV holds out whole `pop.id` crosses.
+Crosses can share parents, so this is not necessarily a test of prediction for
+unseen parents. Each model uses exactly the same splits.
+
+```{r}
+settings <- list(seed = 20261130, folds = 5, repeats = 3,
+                 n_pc = 5, block_size = 4000)
+```
+
+```{r}
+set.seed(settings$seed)
+```
+
+```{r}
+random_splits <- bind_rows(lapply(seq_len(settings$repeats), function(repetition) {
+  tibble(scheme = "random", repetition = repetition,
+         plant = seq_len(nrow(plants)),
+         fold = sample(rep(seq_len(settings$folds), length.out = nrow(plants))))
+}))
+```
+
+Assign whole crosses to folds, balancing approximately by plant count.
+
+```{r}
+cross_sizes <- plants %>%
+  count(cross, name = "n") %>%
+  slice_sample(prop = 1) %>%
+  arrange(desc(n))
+```
+
+```{r}
+if (nrow(cross_sizes) < settings$folds) stop("Not enough crosses for grouped CV.")
+```
+
+```{r}
+fold_sizes <- integer(settings$folds)
+cross_fold <- integer(nrow(cross_sizes))
+for (i in seq_len(nrow(cross_sizes))) {
+  candidates <- which(fold_sizes == min(fold_sizes))
+  chosen <- candidates[sample.int(length(candidates), 1)]
+  cross_fold[i] <- chosen
+  fold_sizes[chosen] <- fold_sizes[chosen] + cross_sizes$n[i]
+}
+cross_sizes$fold <- cross_fold
+```
+
+```{r}
+grouped_splits <- tibble(
+  scheme = "grouped_cross", repetition = 1L, plant = seq_len(nrow(plants)),
+  fold = cross_sizes$fold[match(plants$cross, cross_sizes$cross)]
+)
+```
+
+```{r}
+splits <- bind_rows(random_splits, grouped_splits)
+```
+
+```{r}
+split_checks <- splits %>%
+  group_by(scheme, repetition) %>%
+  summarise(plants = n_distinct(plant), rows = n(), folds = n_distinct(fold),
+            .groups = "drop")
+if (any(split_checks$plants != nrow(plants)) ||
+    any(split_checks$rows != nrow(plants)) ||
+    any(split_checks$folds != settings$folds) ||
+    anyNA(splits$fold) ||
+    any(tapply(grouped_splits$fold, plants$cross,
+               function(x) length(unique(x))) != 1)) {
+  stop("Invalid cross-validation splits.")
+}
+split_checks
+```
+
+## Fold-specific genomic kernels and PCs
+
+For each fold, SNP means and standard deviations are estimated from training
+plants only. Monomorphic training SNPs are dropped. The same transformations
+are applied to held-out plants. Missing or nonfinite marker values cause an
+error rather than being silently imputed.
+
+The genomic kernel is the cross-product of standardized markers, divided by
+the number of retained SNPs. This gives equal prior variance to standardized
+SNP effects; it is not the same weighting as rrBLUP's default `A.mat()`. The
+small kernel is equivalent to ridge regression on these standardized SNPs.
+The PCA kernel is calculated separately from the pruned SNPs. Its training
+eigenvectors define the PCs, and held-out plants are projected onto them.
+
+```{r}
+make_kernels <- function(markers, train_rows, test_rows, is_pca_snp, block_size) {
+  n_train <- length(train_rows)
+  n_test <- length(test_rows)
+  genomic_train <- matrix(0, n_train, n_train)
+  genomic_test <- matrix(0, n_test, n_train)
+  pca_train <- matrix(0, n_train, n_train)
+  pca_test <- matrix(0, n_test, n_train)
+  n_genomic <- 0L
+  n_pca <- 0L
+
+  for (start in seq.int(1L, ncol(markers), by = block_size)) {
+    columns <- seq.int(start, min(start + block_size - 1L, ncol(markers)))
+    train <- markers[train_rows, columns, drop = FALSE]
+    test <- markers[test_rows, columns, drop = FALSE]
+    if (any(!is.finite(train)) || any(!is.finite(test))) {
+      stop("Nonfinite marker values in SNP block beginning at column ", start)
+    }
+
+    center <- colMeans(train)
+    train <- sweep(train, 2, center, "-")
+    scale <- sqrt(colSums(train^2) / (n_train - 1))
+    keep <- scale > 0 & is.finite(scale)
+    if (!any(keep)) next
+    train <- sweep(train[, keep, drop = FALSE], 2, scale[keep], "/")
+    test <- sweep(test[, keep, drop = FALSE], 2, center[keep], "-")
+    test <- sweep(test, 2, scale[keep], "/")
+
+    genomic_train <- genomic_train + tcrossprod(train)
+    genomic_test <- genomic_test + tcrossprod(test, train)
+    n_genomic <- n_genomic + sum(keep)
+    pca_keep <- is_pca_snp[columns][keep]
+    if (any(pca_keep)) {
+      pca_train <- pca_train + tcrossprod(train[, pca_keep, drop = FALSE])
+      pca_test <- pca_test + tcrossprod(test[, pca_keep, drop = FALSE],
+                                       train[, pca_keep, drop = FALSE])
+      n_pca <- n_pca + sum(pca_keep)
+    }
+  }
+  if (n_genomic == 0 || n_pca == 0) stop("No variable training SNPs for kernel or PCA.")
+  list(genomic_train = genomic_train / n_genomic,
+       genomic_test = genomic_test / n_genomic,
+       pca_train = pca_train / n_pca, pca_test = pca_test / n_pca,
+       n_genomic = n_genomic, n_pca = n_pca)
+}
+```
+
+```{r}
+make_pcs <- function(kernels, n_pc) {
+  eig <- eigen(kernels$pca_train, symmetric = TRUE)
+  if (length(eig$values) < n_pc ||
+      any(eig$values[seq_len(n_pc)] <= max(eig$values) * 1e-10)) {
+    stop("Insufficient training PCA rank for the requested number of PCs.")
+  }
+  vectors <- eig$vectors[, seq_len(n_pc), drop = FALSE]
+  test <- sweep(kernels$pca_test %*% vectors, 2,
+                eig$values[seq_len(n_pc)], "/")
+  colnames(vectors) <- colnames(test) <- paste0("PC", seq_len(n_pc))
+  list(train = vectors, test = test)
+}
+```
+
+## Fit the models and predict held-out plants
+
+`mixed.solve()` estimates the genomic and residual variances by REML. Its
+training kernel and the held-out-to-training kernel give total phenotype
+predictions, including the fixed effects. The PC-only baseline uses ordinary
+linear regression.
+
+```{r}
+predict_genomic <- function(y, x_train, x_test, kernels) {
+  fit <- mixed.solve(y = y, X = x_train, K = kernels$genomic_train,
+                     method = "REML", return.Hinv = TRUE)
+  prediction <- x_test %*% fit$beta +
+    kernels$genomic_test %*% fit$Hinv %*% (y - x_train %*% fit$beta)
+  if (any(!is.finite(prediction))) stop("Nonfinite genomic predictions.")
+  as.vector(prediction)
+}
+```
+
+```{r}
+run_fold <- function(split, plants, markers, is_pca_snp, settings) {
+  test <- split$plant[split$fold == unique(split$test_fold)]
+  train <- setdiff(seq_len(nrow(plants)), test)
+  if (length(test) == 0 || length(train) <= settings$n_pc + 1) {
+    stop("Insufficient training or test plants in a fold.")
+  }
+  kernels <- make_kernels(markers, plants$marker_row[train],
+                          plants$marker_row[test], is_pca_snp, settings$block_size)
+  pcs <- make_pcs(kernels, settings$n_pc)
+  x_train <- cbind(intercept = 1, pcs$train)
+  x_test <- cbind(intercept = 1, pcs$test)
+  if (qr(x_train)$rank != ncol(x_train)) stop("Fixed effects are not full rank.")
+  y <- plants$observed[train]
+  intercept_train <- x_train[, 1, drop = FALSE]
+  intercept_test <- x_test[, 1, drop = FALSE]
+
+  predictions <- list(
+    SNPs = predict_genomic(y, intercept_train, intercept_test, kernels),
+    SNPs_PCs = predict_genomic(y, x_train, x_test, kernels),
+    PCs = as.vector(x_test %*% qr.coef(qr(x_train), y))
+  )
+  if (any(!is.finite(unlist(predictions)))) stop("Nonfinite predictions.")
+  bind_rows(lapply(names(predictions), function(model) {
+    predicted <- predictions[[model]]
+    tibble(scheme = split$scheme[1], repetition = split$repetition[1],
+           fold = unique(split$test_fold), model = model,
+           Unique.ID = plants$Unique.ID[test], cross = plants$cross[test],
+           observed = plants$observed[test], predicted = predicted,
+           n_snp = kernels$n_genomic, n_pca_snp = kernels$n_pca)
+  }))
+}
+```
+
+```{r}
+fold_jobs <- splits %>% distinct(scheme, repetition, fold)
+```
+
+```{r}
+predictions <- bind_rows(lapply(seq_len(nrow(fold_jobs)), function(i) {
+  job <- fold_jobs[i, ]
+  message("Running ", job$scheme, " repetition ", job$repetition,
+          ", fold ", job$fold, " of ", settings$folds)
+  split <- splits %>% filter(scheme == job$scheme, repetition == job$repetition)
+  split$test_fold <- job$fold
+  run_fold(split, plants, markers, is_pca_snp, settings)
+}))
+```
+
+## Compare and save results
+
+Metrics are calculated over all out-of-fold predictions for each model and
+repetition. Correlation with observed phenotype is predictive ability, not
+accuracy against true breeding values. Random-CV repetitions overlap, so they
+are not independent replicates for confidence intervals.
+
+```{r}
+metrics <- predictions %>%
+  group_by(scheme, repetition, model) %>%
+  summarise(
+    n = n(),
+    pearson_r = if (sd(observed) > 0 && sd(predicted) > 0) {
+      cor(observed, predicted)
+    } else {
+      NA_real_
+    },
+    rmse = sqrt(mean((observed - predicted)^2)),
+    mae = mean(abs(observed - predicted)),
+    .groups = "drop"
+  )
+metrics
+```
+
+```{r}
+fold_counts <- predictions %>%
+  count(scheme, repetition, fold, model, name = "test_plants")
+fold_counts
+```
+
+```{r}
+ggplot(predictions, aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.5) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  facet_grid(scheme ~ model) +
+  labs(x = "Observed log2(height.cm)", y = "Predicted log2(height.cm)",
+       title = "Out-of-fold genomic predictions")
+```
+
+The SNP filtering, BEAGLE imputation, and PCA SNP pruning were performed on
+the full F2 genotype cohort before CV. No held-out phenotypes enter training,
+and scaling and PCs are refit in each fold, but these results are conditional
+on that earlier cohort-wide genotype preprocessing.
+
+The following files are overwritten when this analysis is run again.
+
+```{r}
+output_dir <- here("GWAS-traditional", "output", "genomic_prediction_F2")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r}
+write_csv(predictions, file.path(output_dir, "cv_predictions.csv"))
+```
+
+```{r}
+write_csv(metrics, file.path(output_dir, "cv_metrics.csv"))
+```
+
+```{r}
+write_csv(fold_counts, file.path(output_dir, "cv_fold_counts.csv"))
+```
+
+```{r}
+saveRDS(settings, file.path(output_dir, "cv_settings.Rds"))
+```
