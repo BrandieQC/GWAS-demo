@@ -1,11 +1,11 @@
 ---
-title: "F2 genomic prediction with rrBLUP"
+title: "Genomic prediction with rrBLUP"
 author: "Julin Maloof"
 date: "2026-11-30"
 output: html_document
 ---
 
-We will predict log2 plant height using the F2 marker data saved by script 03.
+We will predict log2 plant height using a marker dataset saved by script 03.
 We compare genomic prediction with and without five population PCs, alongside
 a PC-only baseline. First we fit and predict the same plants, then we evaluate
 predictions for held-out plants by cross-validation. All models include an
@@ -15,7 +15,7 @@ The saved marker matrix contains over a million SNPs. This analysis can take a
 long time and needs several GB of memory. The genomic relationship matrix and
 PCs are computed in SNP blocks; cross-validation folds can run in parallel.
 
-## Load libraries and data
+## Load libraries
 
 ```{r, message=FALSE}
 library(rrBLUP)
@@ -25,14 +25,68 @@ library(foreach)
 library(doParallel)
 ```
 
+## settings
+
+### Data directory
 ```{r}
 snp_dir <- "/analyzed_data/GWAS_workshop/data/filtered_snps"
 ```
 
+### Plant subset
+Choose F2 plants, all crosses, or all plants. Each dataset uses its own saved
+gData object and pruned PCA SNP list.
+
+```{r}
+dataset <- "all" # "F2", "crosses", or "all"
+```
+### SNPs subset
 Choose `pca_snps` (the default) for the strictly pruned SNPs, or `full` for
 all SNPs in the saved gData object. Set `snp_set` in the code chunk below.
+In my (JM) testing, the results are equivalent, or possibly slightly better for
+the smaller SNP set.
 ```{r}
-snp_set <- "pca_snps" # or "full"
+snp_set <- "pca_snps" # "pca_snps" or "full"
+```
+
+### Analysis settings
+
+`cv_workers` controls how many folds run at once. Start with four on a
+machine with sufficient free memory, or set it to `1` for sequential execution.
+Each worker needs additional memory for its SNP blocks and model calculations.
+Parallel execution uses forked processes and requires Linux or macOS; on
+Windows, use `cv_workers = 1`. Forking can be unsafe in some R GUI or
+multithreaded environments; if needed, run the document using `Rscript`.
+The `foreach` parallel backend uses `doParallel`, as in script 03, and is
+reset to sequential after the folds complete.
+
+12 workers okay for F2 and crosses, but reduce to 8 if analyzing all plants.
+
+```{r}
+settings <- list(seed = 20261130, folds = 5, repeats = 3,
+                 n_pc = 5, block_size = 4000, snp_set = snp_set,
+                 cv_workers = 12, dataset = dataset)
+```
+
+```{r}
+output_dir <- here("GWAS-traditional", "output",
+                   paste0("genomic_prediction_", dataset, "_A_mat_", snp_set))
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Load Data
+
+```{r}
+dataset_files <- list(
+  F2 = c(gdata = "WL2_2025_F2_gdata.Rds",
+         pca = "WL2_2025_F2_snps_for_kin_pca.txt"),
+  crosses = c(gdata = "WL2_2025_crosses_gdata.Rds",
+              pca = "WL2_2025_crosses_snps_for_kin_pca.txt"),
+  all = c(gdata = "WL2_2025_gdata.Rds",
+          pca = "WL2_2025_snps_for_kin_pca.txt")
+)
+if (length(dataset) != 1 || is.na(dataset) || !dataset %in% names(dataset_files)) {
+  stop("dataset must be 'F2', 'crosses', or 'all'.")
+}
 ```
 
 Load geno and pheno data.
@@ -40,7 +94,7 @@ Load geno and pheno data.
 Note the genotype object was saved before phenotypes were attached in script 03 (so we need to add them).
  Its LOCO kinship matrices are not used here.
 ```{r}
-geno <- readRDS(file.path(snp_dir, "WL2_2025_F2_gdata.Rds"))
+geno <- readRDS(file.path(snp_dir, dataset_files[[dataset]][["gdata"]]))
 
 size <- read_csv(
   here("GWAS-traditional", "data", "WL2_2025_Size-Merged.csv"),
@@ -53,7 +107,7 @@ size <- read_csv(
 
 ```{r}
 markers <- geno$markers
-pca_snps <- readLines(file.path(snp_dir, "WL2_2025_F2_snps_for_kin_pca.txt"))
+pca_snps <- readLines(file.path(snp_dir, dataset_files[[dataset]][["pca"]]))
 is_pca_snp <- colnames(markers) %in% pca_snps
 if (sum(is_pca_snp) < 5) stop("Too few PCA SNPs found in the marker matrix.")
 ```
@@ -96,28 +150,6 @@ genomic_columns <- if (snp_set == "full") {
 cat("SNPs in analysis: ", length(genomic_columns))
 ```
 
-## Analysis settings
-
-`cv_workers` controls how many folds run at once. Start with four on a
-machine with sufficient free memory, or set it to `1` for sequential execution.
-Each worker needs additional memory for its SNP blocks and model calculations.
-Parallel execution uses forked processes and requires Linux or macOS; on
-Windows, use `cv_workers = 1`. Forking can be unsafe in some R GUI or
-multithreaded environments; if needed, run the document using `Rscript`.
-The `foreach` parallel backend uses `doParallel`, as in script 03, and is
-reset to sequential after the folds complete.
-
-```{r}
-settings <- list(seed = 20261130, folds = 5, repeats = 3,
-                 n_pc = 5, block_size = 4000, snp_set = snp_set,
-                 cv_workers = 12)
-```
-
-```{r}
-output_dir <- here("GWAS-traditional", "output",
-                   paste0("genomic_prediction_F2_A_mat_", snp_set))
-dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-```
 
 ## Genomic kernels and PCs
 
@@ -347,19 +379,20 @@ rm(all_A_kernel)
 ## Set up cross-validation
 
 Random five-fold CV, repeated three times, estimates prediction for plants
-similar to those sampled. Grouped five-fold CV holds out whole `pop.id` crosses.
+similar to those sampled. Grouped five-fold CV holds out whole `pop.id` groups.
+For the all-plants dataset, these include parental populations as well as crosses.
 Crosses can share parents, so this is not necessarily a test of prediction for
-unseen parents. Each model and SNP set uses exactly the same splits. Fold
-assignments are saved by plant ID and reused on later runs; if the eligible
-plants or cross labels change, the script stops rather than silently changing
-the comparison. To deliberately start a new comparison, move the saved
-`cv_splits.csv` and old predictions out of the full-set output folder first.
+unseen parents. Each model and SNP set within a dataset uses the same splits.
+Fold assignments are saved separately for each dataset and reused on later runs;
+if the eligible plants or group labels change, the script stops rather than
+silently changing the comparison. To deliberately start a new comparison, move
+that dataset's saved `cv_splits.csv` and any legacy predictions aside first.
 
-The existing full-set predictions are used to recover the splits on the first
-run if no `cv_splits.csv` exists.
+For F2 only, existing full-set predictions are used to recover the splits on
+the first run if no `cv_splits.csv` exists.
 
 ```{r}
-full_output_dir <- here("GWAS-traditional", "output", "genomic_prediction_F2")
+full_output_dir <- here("GWAS-traditional", "output", paste0("genomic_prediction_", dataset))
 
 splits_path <- file.path(full_output_dir, "cv_splits.csv")
 
@@ -372,7 +405,7 @@ First check for saved splits or previous full-set predictions.
 saved_splits <- if (file.exists(splits_path)) {
   read_csv(splits_path, col_types = cols(Unique.ID = col_character()),
            show_col_types = FALSE)
-} else if (file.exists(previous_predictions_path)) {
+} else if (dataset == "F2" && file.exists(previous_predictions_path)) {
   read_csv(previous_predictions_path, col_types = cols(Unique.ID = col_character()),
            show_col_types = FALSE) %>%
     distinct(scheme, repetition, fold, Unique.ID, cross)
@@ -617,7 +650,7 @@ ggsave(file.path(output_dir, "cv_predictions.png"), plot = cv_plot,
 ```
 
 The SNP filtering, BEAGLE imputation, and PCA SNP pruning were performed on
-the full F2 genotype cohort before CV. No held-out phenotypes enter training,
+the selected genotype cohort before CV. No held-out phenotypes enter training,
 and scaling and PCs are refit in each fold, but these results are conditional
 on that earlier cohort-wide genotype preprocessing.
 
@@ -633,4 +666,8 @@ write_csv(metrics, file.path(output_dir, "cv_metrics.csv"))
 write_csv(fold_counts, file.path(output_dir, "cv_fold_counts.csv"))
 
 saveRDS(settings, file.path(output_dir, "cv_settings.Rds"))
+```
+
+```{r}
+
 ```
