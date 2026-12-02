@@ -1,0 +1,430 @@
+---
+title: "Genomic prediction with tree methods"
+author: "Julin Maloof"
+date: "2026-12-01"
+output: html_document
+---
+
+NOTE THIS IS AI GENERATED CODE THAT HAS NOT BEEN VALIDATED.  IT CURRENTLY UNDERPERFORMS THE RRBLUP METHOD.  THAT MAY BE THE TRUE RESULT OR IT MAY BE THAT BETTER TUNING WOULD IMPROVE THESE FITS.
+
+Predict log2 plant height with random forests and gradient boosting, using PCs
+only, SNPs only, or bed and SNPs. Both methods use the same cross-validation
+folds as script 05. Bed is only useful as a predictor when the bed of a new
+plant is known. In-sample predictions are optimistic; use cross-validation to
+assess prediction for held-out plants.
+
+Random forests use `ranger` and gradient boosting uses `xgboost`. Install these
+packages along with the packages used below before running the script. Tree
+models can require substantial memory and time, especially with `snp_set =
+"full"`; start with the pruned SNPs. Jobs run sequentially, with the number of
+threads controlled by `threads`.
+
+## Libraries and settings
+
+```{r, message=FALSE}
+library(tidyverse)
+library(here)
+library(ranger)
+library(xgboost)
+```
+
+```{r}
+snp_dir <- "/analyzed_data/GWAS_workshop/data/filtered_snps"
+dataset <- "crosses" # "F2", "crosses", or "all"
+snp_set <- "pca_snps" # "pca_snps" or "full"
+settings <- list(seed = 20261130, folds = 5, repeats = 3,
+                 n_pc = 5, block_size = 4000, dataset = dataset,
+                 snp_set = snp_set, threads = 8, forest_trees = 500,
+                 boost_rounds = 300, boost_depth = 6, boost_eta = 0.05)
+
+dataset_files <- list(
+  F2 = c(gdata = "WL2_2025_F2_gdata.Rds",
+         pca = "WL2_2025_F2_snps_for_kin_pca.txt"),
+  crosses = c(gdata = "WL2_2025_crosses_gdata.Rds",
+              pca = "WL2_2025_crosses_snps_for_kin_pca.txt"),
+  all = c(gdata = "WL2_2025_gdata.Rds",
+          pca = "WL2_2025_snps_for_kin_pca.txt")
+)
+if (length(dataset) != 1 || is.na(dataset) || !dataset %in% names(dataset_files)) {
+  stop("dataset must be 'F2', 'crosses', or 'all'.")
+}
+if (length(snp_set) != 1 || is.na(snp_set) || !snp_set %in% c("full", "pca_snps")) {
+  stop("snp_set must be 'full' or 'pca_snps'.")
+}
+output_dir <- here("GWAS-traditional", "output",
+                   paste0("genomic_prediction_", dataset, "_tree_", snp_set))
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Load and prepare data
+
+The plant and SNP selections match script 05. SNPs are used as 0/1/2 dosages;
+missing or nonfinite values are rejected. The PC-only model uses the pruned
+PCA SNPs regardless of `snp_set`.
+
+```{r}
+geno <- readRDS(file.path(snp_dir, dataset_files[[dataset]][["gdata"]]))
+markers <- geno$markers
+size <- read_csv(here("GWAS-traditional", "data", "WL2_2025_Size-Merged.csv"),
+                 col_types = cols(Unique.ID = col_character(), .default = col_guess()),
+                 show_col_types = FALSE)
+pca_snps <- readLines(file.path(snp_dir, dataset_files[[dataset]][["pca"]]))
+is_pca_snp <- colnames(markers) %in% pca_snps
+if (sum(is_pca_snp) < 5) stop("Too few PCA SNPs found in the marker matrix.")
+genomic_columns <- if (snp_set == "full") seq_len(ncol(markers)) else which(is_pca_snp)
+
+survey <- size %>% filter(survey_date == "2025-06-09")
+input_summary <- tibble(
+  survey_plants = nrow(survey),
+  with_genotypes = sum(survey$Unique.ID %in% rownames(markers)),
+  without_genotypes = sum(!survey$Unique.ID %in% rownames(markers)),
+  invalid_height = sum(survey$Unique.ID %in% rownames(markers) &
+                         (!is.finite(survey$height.cm) | survey$height.cm <= 0))
+)
+input_summary
+plants <- survey %>%
+  filter(Unique.ID %in% rownames(markers), is.finite(height.cm), height.cm > 0) %>%
+  mutate(Unique.ID, cross = pop.id, observed = log2(height.cm), bed = bed, .keep = "none")
+if (nrow(plants) < 50 || anyNA(plants$cross) ||
+    any(!nzchar(trimws(plants$cross)))) {
+  stop("Need at least 50 eligible plants and a pop.id cross label for each.")
+}
+if (anyNA(plants$bed) || any(!nzchar(trimws(plants$bed)))) {
+  stop("Each eligible plant must have a bed label.")
+}
+if (anyDuplicated(plants$Unique.ID)) stop("Eligible plant IDs must be unique.")
+```
+
+## Cross-validation splits
+
+Reuse script 05's saved splits, including legacy F2 predictions when no split
+file exists. If neither exists, create the same seeded random and grouped-cross
+splits as script 05 and save them in its shared dataset directory. Existing
+splits must match the current plants, cross labels, and settings. Move the
+saved splits and any legacy F2 predictions aside to start a new comparison.
+
+```{r}
+full_output_dir <- here("GWAS-traditional", "output", paste0("genomic_prediction_", dataset))
+splits_path <- file.path(full_output_dir, "cv_splits.csv")
+previous_predictions_path <- file.path(full_output_dir, "cv_predictions.csv")
+saved_splits <- if (file.exists(splits_path)) {
+  read_csv(splits_path, col_types = cols(Unique.ID = col_character()),
+           show_col_types = FALSE)
+} else if (dataset == "F2" && file.exists(previous_predictions_path)) {
+  read_csv(previous_predictions_path, col_types = cols(Unique.ID = col_character()),
+           show_col_types = FALSE) %>%
+    distinct(scheme, repetition, fold, Unique.ID, cross)
+} else {
+  NULL
+}
+
+if (is.null(saved_splits)) {
+  set.seed(settings$seed)
+  random_splits <- bind_rows(lapply(seq_len(settings$repeats), function(repetition) {
+    tibble(scheme = "random", repetition = repetition,
+           plant = seq_len(nrow(plants)),
+           fold = sample(rep(seq_len(settings$folds), length.out = nrow(plants))))
+  }))
+  cross_sizes <- plants %>% count(cross, name = "n") %>%
+    slice_sample(prop = 1) %>% arrange(desc(n))
+  if (nrow(cross_sizes) < settings$folds) stop("Not enough crosses for grouped CV.")
+  fold_sizes <- integer(settings$folds)
+  cross_fold <- integer(nrow(cross_sizes))
+  for (i in seq_len(nrow(cross_sizes))) {
+    candidates <- which(fold_sizes == min(fold_sizes))
+    chosen <- candidates[sample.int(length(candidates), 1)]
+    cross_fold[i] <- chosen
+    fold_sizes[chosen] <- fold_sizes[chosen] + cross_sizes$n[i]
+  }
+  cross_sizes$fold <- cross_fold
+  grouped_splits <- tibble(
+    scheme = "grouped_cross", repetition = 1L, plant = seq_len(nrow(plants)),
+    fold = cross_sizes$fold[match(plants$cross, cross_sizes$cross)]
+  )
+  saved_splits <- bind_rows(random_splits, grouped_splits) %>%
+    mutate(Unique.ID = plants$Unique.ID[plant], cross = plants$cross[plant]) %>%
+    select(scheme, repetition, fold, Unique.ID, cross)
+}
+if (!all(c("scheme", "repetition", "fold", "Unique.ID", "cross") %in% names(saved_splits))) {
+  stop("Saved splits are missing required columns.")
+}
+splits <- saved_splits %>%
+  select(scheme, repetition, fold, Unique.ID, cross) %>%
+  mutate(plant = match(Unique.ID, plants$Unique.ID))
+split_checks <- splits %>% group_by(scheme, repetition) %>%
+  summarise(plants = n_distinct(plant), rows = n(), folds = n_distinct(fold),
+            .groups = "drop")
+expected_runs <- bind_rows(
+  tibble(scheme = "random", repetition = seq_len(settings$repeats)),
+  tibble(scheme = "grouped_cross", repetition = 1L)
+)
+if (anyNA(splits) || nrow(split_checks) != nrow(expected_runs) ||
+    nrow(anti_join(split_checks, expected_runs, by = c("scheme", "repetition"))) > 0 ||
+    any(!splits$fold %in% seq_len(settings$folds)) ||
+    any(split_checks$plants != nrow(plants)) || any(split_checks$rows != nrow(plants)) ||
+    any(split_checks$folds != settings$folds) ||
+    any(splits$cross != plants$cross[splits$plant]) ||
+    any(tapply(splits$fold[splits$scheme == "grouped_cross"],
+               splits$cross[splits$scheme == "grouped_cross"],
+               function(x) length(unique(x))) != 1)) {
+  stop("Saved cross-validation splits do not match the current plants, crosses, or settings.")
+}
+split_checks
+dir.create(full_output_dir, recursive = TRUE, showWarnings = FALSE)
+if (!file.exists(splits_path)) {
+  write_csv(select(splits, scheme, repetition, fold, Unique.ID, cross), splits_path)
+}
+```
+
+## Fit and predict
+
+The PCA functions below match script 05: SNP means and standard deviations
+and the PC axes are estimated from training plants only, and held-out plants
+are projected onto those axes. Tree hyperparameters are fixed in advance, not
+tuned on held-out outcomes. Bed is encoded using training-bed levels; a fold
+with an unseen held-out bed stops with an error.
+
+```{r}
+make_pca_kernel <- function(markers, train_rows, test_rows, columns, block_size) {
+  n_train <- length(train_rows)
+  n_test <- length(test_rows)
+  pca_train <- matrix(0, n_train, n_train)
+  pca_test <- matrix(0, n_test, n_train)
+  n_snp <- 0L
+
+  for (start in seq.int(1L, length(columns), by = block_size)) {
+    block <- columns[seq.int(start, min(start + block_size - 1L, length(columns)))]
+    train <- markers[train_rows, block, drop = FALSE]
+    test <- markers[test_rows, block, drop = FALSE]
+    if (any(!is.finite(train)) || any(!is.finite(test))) {
+      stop("Nonfinite marker values in SNP block beginning at column ", start)
+    }
+
+    center <- colMeans(train)
+    train <- sweep(train, 2, center, "-")
+    scale <- sqrt(colSums(train^2) / (n_train - 1))
+    keep <- scale > 0 & is.finite(scale)
+    if (!any(keep)) next
+    train <- sweep(train[, keep, drop = FALSE], 2, scale[keep], "/")
+    test <- sweep(test[, keep, drop = FALSE], 2, center[keep], "-")
+    test <- sweep(test, 2, scale[keep], "/")
+
+    pca_train <- pca_train + tcrossprod(train)
+    pca_test <- pca_test + tcrossprod(test, train)
+    n_snp <- n_snp + sum(keep)
+  }
+  if (n_snp == 0) stop("No variable training SNPs for PCA.")
+  list(train = pca_train / n_snp, test = pca_test / n_snp, n_snp = n_snp)
+}
+
+make_pcs <- function(markers, train_rows, test_rows, is_pca_snp, block_size, n_pc) {
+  pca_kernel <- make_pca_kernel(markers, train_rows, test_rows,
+                                which(is_pca_snp), block_size)
+  eig <- eigen(pca_kernel$train, symmetric = TRUE)
+  if (length(eig$values) < n_pc ||
+      any(eig$values[seq_len(n_pc)] <= max(eig$values) * 1e-10)) {
+    stop("Insufficient training PCA rank for the requested number of PCs.")
+  }
+  vectors <- eig$vectors[, seq_len(n_pc), drop = FALSE]
+  test <- sweep(pca_kernel$test %*% vectors, 2,
+                eig$values[seq_len(n_pc)], "/")
+  colnames(vectors) <- colnames(test) <- paste0("PC", seq_len(n_pc))
+  list(train = vectors, test = test, n_snp = pca_kernel$n_snp)
+}
+```
+
+```{r}
+make_tree_features <- function(plants, markers, train, test, is_pca_snp,
+                               genomic_columns, settings, predictor_set) {
+  if (predictor_set == "PCs") {
+    pcs <- make_pcs(markers, plants$Unique.ID[train], plants$Unique.ID[test],
+                    is_pca_snp, settings$block_size, settings$n_pc)
+    return(list(train = pcs$train, test = pcs$test))
+  }
+  train_x <- markers[plants$Unique.ID[train], genomic_columns, drop = FALSE]
+  test_x <- markers[plants$Unique.ID[test], genomic_columns, drop = FALSE]
+  if (any(!is.finite(train_x)) || any(!is.finite(test_x)) ||
+      any(train_x < 0 | train_x > 2) || any(test_x < 0 | test_x > 2)) {
+    stop("Tree models require finite SNP dosages between 0 and 2.")
+  }
+  if (predictor_set == "bed_SNPs") {
+    bed_levels <- sort(unique(plants$bed[train]))
+    unseen <- setdiff(unique(plants$bed[test]), bed_levels)
+    if (length(unseen) > 0) {
+      stop("Held-out bed(s) absent from training: ", paste(unseen, collapse = ", "))
+    }
+    if (length(bed_levels) > 1L) {
+      bed <- model.matrix(~ bed, data = data.frame(
+        bed = factor(plants$bed[c(train, test)], levels = bed_levels)),
+        contrasts.arg = list(bed = "contr.treatment"))[, -1, drop = FALSE]
+      train_x <- cbind(train_x, bed[seq_along(train), , drop = FALSE])
+      test_x <- cbind(test_x, bed[length(train) + seq_along(test), , drop = FALSE])
+    }
+  } else if (predictor_set != "SNPs") {
+    stop("Unknown predictor set: ", predictor_set)
+  }
+  colnames(train_x) <- colnames(test_x) <- paste0("feature_", seq_len(ncol(train_x)))
+  list(train = train_x, test = test_x)
+}
+
+predict_tree <- function(y, train_x, test_x, method, settings, seed) {
+  if (method == "random_forest") {
+    fit <- ranger::ranger(x = train_x, y = y,
+                          num.trees = settings$forest_trees,
+                          num.threads = settings$threads, seed = seed)
+    prediction <- predict(fit, data = test_x,
+                          num.threads = settings$threads)$predictions
+  } else if (method == "gradient_boosting") {
+    set.seed(seed)
+    fit <- xgboost::xgb.train(
+      data = xgboost::xgb.DMatrix(train_x, label = y),
+      params = list(objective = "reg:squarederror", max_depth = settings$boost_depth,
+                    eta = settings$boost_eta, nthread = settings$threads, seed = seed),
+      nrounds = settings$boost_rounds, verbose = 0)
+    prediction <- predict(fit, xgboost::xgb.DMatrix(test_x),
+                          nthread = settings$threads)
+  } else {
+    stop("Unknown tree method: ", method)
+  }
+  if (any(!is.finite(prediction))) stop("Nonfinite tree predictions.")
+  as.vector(prediction)
+}
+
+run_tree_models <- function(plants, markers, train, test, is_pca_snp,
+                            genomic_columns, settings, seed) {
+  predictor_sets <- c("PCs", "SNPs", "bed_SNPs")
+  methods <- c("random_forest", "gradient_boosting")
+  bind_rows(lapply(seq_along(predictor_sets), function(set_index) {
+    predictor_set <- predictor_sets[set_index]
+    features <- make_tree_features(plants, markers, train, test, is_pca_snp,
+                                   genomic_columns, settings, predictor_set)
+    bind_rows(lapply(seq_along(methods), function(method_index) {
+      method <- methods[method_index]
+      predicted <- predict_tree(plants$observed[train], features$train, features$test,
+                                method, settings, seed + 2L * (set_index - 1L) + method_index)
+      tibble(method = method, predictor_set = predictor_set,
+             model = paste(method, predictor_set, sep = "_"),
+             Unique.ID = plants$Unique.ID[test], cross = plants$cross[test],
+             observed = plants$observed[test], predicted = predicted)
+    }))
+  }))
+}
+```
+
+## In-sample predictions
+
+```{r}
+all_rows <- seq_len(nrow(plants))
+all_predictions <- run_tree_models(plants, markers, all_rows, all_rows, is_pca_snp,
+                                   genomic_columns, settings, settings$seed)
+```
+
+## Cross-validation predictions
+
+Random CV estimates prediction for plants similar to those sampled. Grouped CV
+holds out whole `pop.id` groups, which may share parents; for the all-plants
+dataset these groups include parental populations. Genotype filtering,
+imputation, and PCA SNP pruning were performed on the whole cohort before CV.
+No held-out phenotypes enter training, but results are conditional on that
+cohort-wide preprocessing.
+
+```{r}
+fold_jobs <- splits %>% distinct(scheme, repetition, fold)
+predictions <- bind_rows(lapply(seq_len(nrow(fold_jobs)), function(job_index) {
+  job <- fold_jobs[job_index, ]
+  message("Running ", job$scheme, " repetition ", job$repetition, ", fold ", job$fold)
+  split <- splits %>% filter(scheme == job$scheme, repetition == job$repetition)
+  test <- split$plant[split$fold == job$fold]
+  train <- setdiff(seq_len(nrow(plants)), test)
+  if (length(test) == 0 || length(train) <= settings$n_pc + 1) {
+    stop("Insufficient training or test plants in a fold.")
+  }
+  run_tree_models(plants, markers, train, test, is_pca_snp, genomic_columns,
+                  settings, settings$seed + job_index * 10L) %>%
+    mutate(scheme = job$scheme, repetition = job$repetition, fold = job$fold,
+           .before = 1)
+}))
+```
+
+## Compare and save results
+
+Correlation is predictive ability, not accuracy against true breeding values.
+Random-CV repetitions overlap and are not independent confidence-interval
+replicates. When available, metrics from script 05 for the same dataset and
+SNP set are included in the comparison tables. These comparisons assume script
+05 used the current plants and saved splits. Tree-only results and combined
+comparison tables are saved separately from script 05 and overwritten on
+subsequent runs with the same dataset and SNP set.
+
+```{r}
+summarise_predictions <- function(predictions, groups) {
+  predictions %>% group_by(across(all_of(groups))) %>%
+    summarise(n = n(),
+              pearson_r = if (sd(observed) > 0 && sd(predicted) > 0) {
+                cor(observed, predicted)
+              } else {
+                NA_real_
+              },
+              rmse = sqrt(mean((observed - predicted)^2)),
+              mae = mean(abs(observed - predicted)), .groups = "drop")
+}
+add_script05_metrics <- function(tree_metrics, path) {
+  if (!file.exists(path)) return(tree_metrics)
+  previous <- read_csv(path, show_col_types = FALSE)
+  required <- c("model", "n", "pearson_r", "rmse", "mae")
+  if ("scheme" %in% names(tree_metrics)) required <- c("scheme", "repetition", required)
+  if (!all(required %in% names(previous))) {
+    stop("Script 05 metrics are missing required columns: ", path)
+  }
+  previous <- previous %>%
+    mutate(method = if_else(model == "PCs", "linear_regression", "rrBLUP"),
+           predictor_set = case_when(
+             model == "PCs" ~ "PCs",
+             model == "SNPs_A_mat" ~ "SNPs",
+             model == "SNPs_bed_A_mat" ~ "bed_SNPs",
+             model == "SNPs_PCs_A_mat" ~ "PCs_SNPs",
+             model == "SNPs_PCs_bed_A_mat" ~ "PCs_bed_SNPs",
+             TRUE ~ "other"
+           ))
+  bind_rows(tree_metrics, previous) %>% select(all_of(names(tree_metrics)))
+}
+all_metrics <- summarise_predictions(all_predictions, c("method", "predictor_set", "model"))
+metrics <- summarise_predictions(predictions, c("scheme", "repetition", "method", "predictor_set", "model"))
+script05_output_dir <- here("GWAS-traditional", "output",
+                            paste0("genomic_prediction_", dataset, "_A_mat_", snp_set))
+all_comparison <- add_script05_metrics(all_metrics,
+                                      file.path(script05_output_dir, "in_sample_metrics.csv"))
+comparison <- add_script05_metrics(metrics, file.path(script05_output_dir, "cv_metrics.csv"))
+fold_counts <- predictions %>% count(scheme, repetition, fold, method, predictor_set, model,
+                                     name = "test_plants")
+all_comparison
+comparison
+fold_counts
+```
+
+```{r}
+in_sample_plot <- ggplot(all_predictions, aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.5) + geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  facet_grid(method ~ predictor_set) +
+  labs(x = "Observed log2(height.cm)", y = "Fitted log2(height.cm)",
+       title = "In-sample predictions (not cross-validated)")
+cv_plot <- ggplot(predictions, aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.5) + geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  facet_grid(scheme + method ~ predictor_set) +
+  labs(x = "Observed log2(height.cm)", y = "Predicted log2(height.cm)",
+       title = "Out-of-fold tree predictions")
+in_sample_plot
+cv_plot
+ggsave(file.path(output_dir, "in_sample_predictions.png"), in_sample_plot,
+       width = 12, height = 7, dpi = 300)
+ggsave(file.path(output_dir, "cv_predictions.png"), cv_plot,
+       width = 12, height = 12, dpi = 300)
+write_csv(all_predictions, file.path(output_dir, "in_sample_predictions.csv"))
+write_csv(all_metrics, file.path(output_dir, "in_sample_metrics.csv"))
+write_csv(all_comparison, file.path(output_dir, "in_sample_comparison.csv"))
+write_csv(predictions, file.path(output_dir, "cv_predictions.csv"))
+write_csv(metrics, file.path(output_dir, "cv_metrics.csv"))
+write_csv(comparison, file.path(output_dir, "cv_comparison.csv"))
+write_csv(fold_counts, file.path(output_dir, "cv_fold_counts.csv"))
+saveRDS(settings, file.path(output_dir, "cv_settings.Rds"))
+```

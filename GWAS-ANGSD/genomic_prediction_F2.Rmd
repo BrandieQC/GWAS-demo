@@ -1,0 +1,337 @@
+---
+title: "Genomic prediction of height in *S. tortuosus* F2s from PCAngsd covariance"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 6, fig.height = 4.5)
+library(rrBLUP)
+library(tidyverse)   # includes ggplot2
+
+set.seed(2026)
+theme_set(theme_bw(base_size = 12))
+
+cov_file   <- "GWAS-ANGSD/data/WL2_2025.cov"        # PCAngsd -cov output (n x n, no header)
+ids_file   <- "GWAS-ANGSD/data/metadata_combined.tsv"
+pheno_file <- "GWAS-ANGSD/data/height.txt"
+generation_keep <- "F2"
+n_folds <- 5
+n_reps  <- 10
+```
+
+# Overarching goal
+
+We model height as
+
+$$y = X\beta + g + e, \qquad g \sim N(0,\, G\sigma^2_g), \qquad e \sim N(0,\, I\sigma^2_e)$$
+
+* G is the genomic relationship matrix — here the **PCAngsd covariance matrix**, which is estimated
+  from genotype likelihoods and so already accounts for genotype uncertainty at low coverage.
+* $\hat g$ (the BLUP of $g$) is the **genomic estimated breeding value (GEBV)**.
+* $h^2_{SNP} = \sigma^2_g / (\sigma^2_g + \sigma^2_e)$ once $G$ is scaled to a mean diagonal of 1.
+
+GWAS asks which loci matter, one at a time. Genomic prediction
+uses all markers at once to ask how well can we predict an individual's phenotype. This is the
+right tool for a polygenic trait like height.
+
+# 1. Read and align the inputs
+
+```{r read}
+# --- Covariance matrix (PCAngsd -cov writes a plain numeric n x n matrix) ---
+G_all    <- as.matrix(read.table(cov_file, header = FALSE))
+metadata <- read_tsv(ids_file)
+
+dimnames(G_all) <- list(metadata$Unique.ID, metadata$Unique.ID)
+
+# --- Phenotypes (one value per line, same order as the covariance matrix; -999 = missing) ---
+pheno <- scan(pheno_file, what = numeric())
+pheno_data <- metadata |>
+  mutate(height = if_else(pheno == -999, NA_real_, pheno))
+
+stopifnot(nrow(G_all) == nrow(metadata), length(pheno) == nrow(metadata))
+```
+
+# 2. Keep only F2 plants with a height measurement
+
+```{r subset}
+f2 <- pheno_data |>
+  filter(Type == generation_keep & !is.na(height))
+
+ok <- pheno_data$Type == generation_keep & !is.na(pheno_data$height)
+
+G <- G_all[ok, ok]   # subset rows AND columns, same order as f2
+y <- log2(f2$height)
+n <- length(y)
+
+cat("F2 plants used:", n, "\n")
+summary(y)
+```
+
+```{r plot_y}
+ggplot(tibble(y), aes(y)) +
+  geom_histogram(bins = 30, fill = "grey70", colour = "white") +
+  labs(x = "log2(height)", y = "Number of F2 plants",
+       title = "Phenotype distribution")
+```
+
+> **Note.** PCAngsd centred the covariance using allele frequencies from *all* samples it was run on.
+> Subsetting rows/columns is fine for GBLUP (a constant shift in $G$ is absorbed by the intercept).
+> If you want an F2-only matrix, re-run PCAngsd on the F2 beagle file — the rest of this script
+> is unchanged.
+
+# 3. Sanity-check and scale the covariance matrix
+
+```{r scaleG}
+# Symmetric? (tiny numeric asymmetry is normal; force exact symmetry)
+cat("Max asymmetry:", max(abs(G - t(G))), "\n")
+G <- (G + t(G)) / 2
+
+# Scale so the mean diagonal = 1  ->  sigma2_g is directly comparable to a heritability
+cat("Mean diagonal before scaling:", round(mean(diag(G)), 3), "\n")
+G <- G / mean(diag(G))
+
+# Positive definite? Small negative eigenvalues are common with estimated matrices.
+ev <- eigen(G, symmetric = TRUE, only.values = TRUE)$values
+cat("Smallest eigenvalue:", signif(min(ev), 3), "\n")
+if (min(ev) < 1e-6) {
+  G <- G + diag(1e-4, n)   # tiny ridge so the model is well behaved
+  cat("Added a small ridge (1e-4) to the diagonal.\n")
+}
+```
+
+```{r plotG_hist}
+tibble(relationship = G[upper.tri(G)]) |>
+  ggplot(aes(relationship)) +
+  geom_histogram(bins = 60, fill = "grey70", colour = "white") +
+  labs(x = "Off-diagonal of G", y = "Number of pairs",
+       title = "Pairwise genomic relationships")
+```
+
+```{r plotG_pca}
+eg  <- eigen(G, symmetric = TRUE)
+pcs <- tibble(PC1 = eg$vectors[, 1], PC2 = eg$vectors[, 2], family = f2$pop.id)
+pve <- 100 * eg$values[1:2] / sum(eg$values)
+
+ggplot(pcs, aes(PC1, PC2, colour = family)) +
+  geom_point(size = 2, alpha = 0.8) +
+  labs(x = sprintf("PC1 of G (%.1f%%)", pve[1]),
+       y = sprintf("PC2 of G (%.1f%%)", pve[2]),
+       title = "Structure among F2s") +
+  theme(legend.position = if (n_distinct(pcs$family) > 12) "none" else "right")
+```
+
+**What to look for:** F2 full-sibs should share relationships of ~0.5 (relative to the mean
+diagonal); clusters on the PC plot should correspond to F2 families / crosses.
+
+# 4. Fit GBLUP on all F2s
+
+```{r fit}
+# Fixed effects: intercept, plus garden block if we want to expand the model
+X <- matrix(1, n, 1)
+
+fit <- mixed.solve(y = y, K = G, X = X)
+
+h2 <- fit$Vu / (fit$Vu + fit$Ve)
+cat(sprintf("sigma2_g = %.3f   sigma2_e = %.3f   h2_SNP = %.2f\n",
+            fit$Vu, fit$Ve, h2))
+
+f2$GEBV <- as.numeric(fit$u)
+```
+
+```{r plotfit}
+tibble(GEBV = f2$GEBV, y = y) |>
+  ggplot(aes(GEBV, y)) +
+  geom_point(colour = "steelblue", alpha = 0.7) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "black", se = FALSE) +
+  labs(x = "GEBV (fitted on all data)", y = "Observed log2(height)",
+       title = "In-sample fit — NOT a measure of prediction")
+```
+
+This in-sample plot always looks good, because each plant's own phenotype went into its GEBV.
+To measure prediction we must hide the phenotypes we predict — that's cross-validation.
+
+# 5. Cross-validation: how well do we predict unseen plants?
+
+Trick: `mixed.solve()` drops `NA` phenotypes from fitting **but still returns a GEBV for every
+individual in $G$**. So a fold is: set test phenotypes to `NA`, refit, read off their GEBVs.
+$G$ is computed without phenotypes, so using the full $G$ leaks no information.
+
+```{r cvfun}
+# Returns out-of-fold GEBVs for every plant, given a fold assignment
+cv_gblup <- function(y, G, X, fold) {
+  pred <- rep(NA_real_, length(y))
+  for (k in unique(fold)) {
+    test   <- fold == k
+    y_mask <- y
+    y_mask[test] <- NA
+    f <- mixed.solve(y = y_mask, K = G, X = X)
+    pred[test] <- f$u[test]
+  }
+  pred
+}
+
+# Predictive ability within each family, averaged (weighted by family size)
+within_family_r <- function(pred, obs, family) {
+  r  <- sapply(split(seq_along(obs), family), function(i)
+          if (length(i) > 3) cor(pred[i], obs[i]) else NA)
+  nn <- table(family)[names(r)]
+  weighted.mean(r, nn, na.rm = TRUE)
+}
+```
+
+We correlate predictions with the phenotype after removing the fitted fixed effects
+($y - X\hat\beta$; with an intercept-only model this is just centred $y$, but it keeps the
+comparison fair if you add a block term to `X` later).
+
+```{r ycorr}
+y_adj <- as.numeric(y - X %*% fit$beta)
+```
+
+## 5a. Random k-fold (repeated)
+
+```{r cv_random}
+cv_res <- tibble()
+for (r in seq_len(n_reps)) {
+  fold <- sample(rep(seq_len(n_folds), length.out = n))
+  pred <- cv_gblup(y, G, X, fold)
+  cv_res <- bind_rows(cv_res, tibble(
+    rep       = r,
+    r_overall = cor(pred, y_adj),
+    r_within  = within_family_r(pred, y_adj, f2$pop.id)
+  ))
+}
+last_pred_random <- pred   # keep one replicate for plotting
+
+summary_random <- c(
+  predictive_ability = mean(cv_res$r_overall),
+  sd                 = sd(cv_res$r_overall),
+  within_family      = mean(cv_res$r_within, na.rm = TRUE)
+)
+round(summary_random, 3)
+```
+
+## 5b. Leave-one-family-out
+
+Harder test: predict a whole F2 family from the *other* families. This is the scenario
+for a new cross that has not been phenotyped.
+
+```{r cv_lofo}
+pred_lofo <- cv_gblup(y, G, X, fold = f2$pop.id)
+r_lofo    <- cor(pred_lofo, y_adj)
+round(r_lofo, 3)
+```
+
+## 5c. Summary
+
+```{r cv_summary}
+cv_table <- tibble(
+  scheme = c("Random 5-fold (overall)",
+             "Random 5-fold (within family)",
+             "Leave-one-family-out"),
+  predictive_ability = c(summary_random["predictive_ability"],
+                         summary_random["within_family"],
+                         r_lofo)
+) |>
+  # Approximate accuracy of the breeding values: r / sqrt(h2)
+  mutate(approx_accuracy = predictive_ability / sqrt(h2))
+
+knitr::kable(cv_table, digits = 3)
+```
+
+```{r plotcv_reps}
+# Each dot is one repeat of the random k-fold; the dashed line is leave-one-family-out
+cv_res |>
+  pivot_longer(c(r_overall, r_within), names_to = "metric", values_to = "r") |>
+  mutate(metric = recode(metric, r_overall = "Overall", r_within = "Within family")) |>
+  ggplot(aes(metric, r)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_hline(yintercept = r_lofo, linetype = "dashed", colour = "firebrick") +
+  geom_boxplot(outlier.shape = NA, width = 0.4, fill = "grey90") +
+  geom_jitter(width = 0.08, alpha = 0.7) +
+  annotate("text", x = 0.6, y = r_lofo, label = "leave-one-family-out",
+           colour = "firebrick", hjust = 0, vjust = -0.5, size = 3.5) +
+  labs(x = NULL, y = "Predictive ability (r)",
+       title = "Prediction accuracy across CV repeats")
+```
+
+```{r plotcv}
+tibble(pred = last_pred_random, y_adj = y_adj) |>
+  ggplot(aes(pred, y_adj)) +
+  geom_point(colour = "darkorange", alpha = 0.7) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "black", se = FALSE) +
+  labs(x = "Out-of-fold GEBV", y = "log2(height), centred",
+       title = sprintf("Random CV (last repeat): r = %.2f", cor(last_pred_random, y_adj)))
+```
+
+**How to read the three numbers**
+
+* *Overall r* mixes two things: telling families apart, and ranking sibs within a family.
+* *Within-family r* is the honest part: predicting **Mendelian segregation** among F2 sibs,
+  which is only possible from the genotypes, not from pedigree.
+  It works only because sibs differ in *realized* relatedness (shared linkage blocks), so expect
+  it to be modest and noisy with ~20 sibs per family; values near zero are not unusual.
+* *Leave-one-family-out r* is what you can expect for a brand-new cross.
+* $r/\sqrt{h^2}$ is an approximate accuracy; it can exceed 1 by chance when $h^2$ is poorly estimated.
+
+# 6. Downstream use: predicting crosses
+
+For an additive trait, the expected mean of a cross is the **mid-parent GEBV**. With GEBVs on
+every F2 we can rank all possible pairings — a direct input to the crossing design.
+
+```{r crosses}
+predict_cross <- function(p1, p2, gebv) (gebv[p1] + gebv[p2]) / 2
+
+gebv <- setNames(f2$GEBV, f2$Unique.ID)
+fam  <- setNames(f2$pop.id, f2$Unique.ID)
+
+# Rank all possible pairs (fine for a few hundred plants: n(n-1)/2 pairs)
+pairs <- t(combn(names(gebv), 2))
+cross_tab <- tibble(parent1 = pairs[, 1],
+                    parent2 = pairs[, 2],
+                    predicted_mean_GEBV = predict_cross(pairs[, 1], pairs[, 2], gebv),
+                    same_family = fam[pairs[, 1]] == fam[pairs[, 2]]) |>
+  arrange(desc(predicted_mean_GEBV))
+
+knitr::kable(head(cross_tab, 10), digits = 3,
+             caption = "Top 10 predicted crosses for height (log2 scale)")
+```
+
+```{r plot_crosses}
+ggplot(cross_tab, aes(predicted_mean_GEBV, fill = same_family)) +
+  geom_histogram(bins = 50, position = "identity", alpha = 0.6) +
+  scale_fill_manual(values = c(`FALSE` = "steelblue", `TRUE` = "darkorange"),
+                    labels = c(`FALSE` = "Between families", `TRUE` = "Within family")) +
+  labs(x = "Predicted mid-parent GEBV", y = "Number of pairings", fill = NULL,
+       title = "Predicted cross values for all F2 pairings") +
+  theme(legend.position = "bottom")
+```
+
+> Mid-parent GEBV predicts the cross **mean** only. Cross **variance** (the spread of offspring)
+> depends on linkage and parental heterozygosity, and needs marker effects plus a genetic map.
+
+# 7. Save outputs
+
+```{r save}
+dir.create("output", showWarnings = FALSE)
+f2 |>
+  select(Unique.ID, pop.id, height, GEBV) |>
+  write_tsv("output/F2_GEBV_height.tsv")
+write_tsv(cv_table, "output/F2_cv_summary.tsv")
+write_tsv(head(cross_tab, 100), "output/F2_top_crosses.tsv")
+```
+
+# Take-home
+
+1. One covariance matrix from PCAngsd is enough to estimate $h^2_{SNP}$ and breeding values.
+2. Always judge prediction by **cross-validation**, never by the in-sample fit.
+3. Within-family accuracy is the honest measure of what genotypes add beyond pedigree.
+4. GEBVs feed straight into decisions downstream (which crosses to make), which GWAS hits alone cannot do for a polygenic trait.
+
+```{r session}
+sessionInfo()
+```

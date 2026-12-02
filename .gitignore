@@ -51,3 +51,4 @@ rsconnect/
 
 *.Rproj*
 GWAS-ANGSD/gwas*
+GWAS-ANGSD/output*
