@@ -75,4 +75,5 @@ l2_height_snp_gene_overlaps %>%
     select(snp, chr, pos, allFreq,pValue, gene_AGI, gene_At_symbol, gene_At_full_name, gene_At_short_description, gene_At_Curator_summary) %>% View()
 
 l2_height_snp_gene_overlaps |> select(gene_At_Curator_summary)
+#may not be this exact MYB - MYBs can be really similar, next step would be to construct a tree of MYBs
 ```

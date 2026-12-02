@@ -65,9 +65,13 @@ it would be more memory efficient to use forked processes but that can cause pro
 8 CPUs okay for F2 data set (uses 50GB RAM).  Use 5 CPU for "crosses" or "all"
 
 ```{r}
-settings <- list(seed = 20261130, folds = 5, repeats = 3,
-                 n_pc = 5, block_size = 4000, snp_set = snp_set,
-                 cv_workers = 5, dataset = dataset)
+settings <- list(seed = 20261130, folds = 5, #number of CV folds 
+                 repeats = 3, #
+                 n_pc = 5, #
+                 block_size = 4000, #size of the blocks of snps for it to process at a time 
+                 snp_set = snp_set,
+                 cv_workers = 5, #number of cpus
+                 dataset = dataset)
 ```
 
 ```{r}
@@ -126,6 +130,7 @@ input_summary <- tibble(
                          (!is.finite(survey$height.cm) | survey$height.cm <= 0))
 )
 input_summary
+#without genotype = non-crosses since we have filtered to just the crosses here 
 ```
 
 ```{r}
@@ -142,7 +147,7 @@ if (anyNA(plants$bed) || any(!nzchar(trimws(plants$bed)))) {
 }
 ```
 
-
+Filter to just keep SNPs in the PCA SNP set
 ```{r}
 if (length(snp_set) != 1 || is.na(snp_set) || !snp_set %in% c("full", "pca_snps")) {
   stop("snp_set must be 'full' or 'pca_snps'.")
@@ -158,6 +163,8 @@ cat("SNPs in analysis: ", length(genomic_columns))
 
 
 ## Genomic kernels and PCs
+
+Have to recompute the genetic relatedness matrix and PCs for each fold of the CV 
 
 For each fit, SNP means and standard deviations are estimated from the training
 plants only. Monomorphic training SNPs are dropped. The same transformations
@@ -201,6 +208,7 @@ make_pca_kernel <- function(markers, train_rows, test_rows, columns, block_size)
   if (n_snp == 0) stop("No variable training SNPs for PCA.")
   list(train = pca_train / n_snp, test = pca_test / n_snp, n_snp = n_snp)
 }
+#this standardizes the SNPs for the make_pcs function below 
 ```
 
 For genomic prediction, `A.mat()` uses centered allele dosages without dividing
@@ -287,10 +295,12 @@ make_pcs <- function(markers, train_rows, test_rows, is_pca_snp, block_size, n_p
 training kernel and the held-out-to-training kernel give total phenotype
 predictions, including the fixed effects. It uses ridge-regression to reduce overfitting.
 The PC-only baseline uses ordinary linear regression.
-`y` is the phenotype and `x_train` or`x_test` contains fixed effects such as PCs. When
-`x_test` is omitted, the function returns fitted values for training plants.
+`y` is the phenotype and `x_train` or`x_test` contains fixed effects such as PCs (or beds). 
+When`x_test` is omitted, the function returns fitted values for training plants.
 Otherwise it predicts test plants using their kernel relationships to training
-plants. `K` is the matrix of genomic relatedness of the plants.
+plants. 
+`K` is the matrix of genomic relatedness of the plants.
+
 Bed is encoded as a categorical fixed effect with an intercept and treatment
 contrasts. In cross-validation, each held-out bed must also occur in training.
 
@@ -312,10 +322,10 @@ make_bed_matrix <- function(bed, train) {
                contrasts.arg = list(bed = "contr.treatment"))
 }
 
-predict_genomic <- function(y, x_train, kernels, x_test = NULL) {
-  fit <- mixed.solve(y = y, X = x_train, K = kernels$genomic_train,
+predict_genomic <- function(y, x_train, kernels, x_test = NULL) { 
+  fit <- mixed.solve(y = y, X = x_train, K = kernels$genomic_train, #fit the GP model
                      method = "REML", return.Hinv = !is.null(x_test))
-  prediction <- if (is.null(x_test)) {
+  prediction <- if (is.null(x_test)) { #make predictions from mixed.solve
     as.vector(x_train %*% fit$beta) + as.vector(fit$u)
   } else {
     x_test %*% fit$beta +
@@ -337,22 +347,22 @@ The selected `snp_set` applies here and in cross-validation.
 ### make and format the various predictors
 ```{r}
 all_A_kernel <- make_A_kernel(markers, plants$Unique.ID, character(),
-                              genomic_columns, settings$block_size)
+                              genomic_columns, settings$block_size) #genomic relatedness matrix 
 ```
 
 ```{r}
 all_pcs <- make_pcs(markers, plants$Unique.ID, character(), is_pca_snp,
-                    settings$block_size, settings$n_pc)
+                    settings$block_size, settings$n_pc) #genetic PCs
 ```
 
 ```{r}
-all_x <- cbind(intercept = 1, all_pcs$train)
+all_x <- cbind(intercept = 1, all_pcs$train) #takes the PCs and adds a column for intercept
 if (qr(all_x)$rank != ncol(all_x)) stop("Fixed effects are not full rank.")
 all_intercept <- all_x[, 1, drop = FALSE]
 ```
 
 ```{r}
-all_bed <- make_bed_matrix(plants$bed, seq_len(nrow(plants)))
+all_bed <- make_bed_matrix(plants$bed, seq_len(nrow(plants))) #recode bed info 
 all_x_bed <- cbind(all_bed, all_pcs$train)
 if (qr(all_x_bed)$rank != ncol(all_x_bed)) stop("Fixed effects with bed are not full rank.")
 ```
@@ -363,6 +373,7 @@ plant's fitted fixed and genomic effects.
 ```{r}
 all_predictions <- tibble(
   Unique.ID = plants$Unique.ID, cross = plants$cross, observed = plants$observed,
+  #column for the different models we're fitting 
   SNPs_A_mat = predict_genomic(plants$observed, all_intercept, all_A_kernel),
   SNPs_bed_A_mat = predict_genomic(plants$observed, all_bed, all_A_kernel),
   SNPs_PCs_A_mat = predict_genomic(plants$observed, all_x, all_A_kernel),
@@ -386,6 +397,9 @@ all_metrics <- all_predictions %>%
             rmse = sqrt(mean((observed - predicted)^2)),
             mae = mean(abs(observed - predicted)), .groups = "drop")
 all_metrics
+
+#mae = mean absolute error 
+#rmse = root mean square error 
 ```
 
 ```{r}
@@ -408,7 +422,7 @@ write_csv(all_metrics, file.path(output_dir, "in_sample_metrics.csv"))
 ```
 
 ```{r}
-rm(all_A_kernel)
+rm(all_A_kernel) #clears up memory 
 ```
 
 ## Set up cross-validation
@@ -591,7 +605,7 @@ run_fold <- function(split, plants, markers, is_pca_snp, settings, genomic_colum
 ```
 
 ```{r}
-fold_jobs <- splits %>% distinct(scheme, repetition, fold)
+fold_jobs <- splits %>% distinct(scheme, repetition, fold) #helps with parallel processing 
 ```
 
 ```{r}
@@ -633,7 +647,7 @@ run_cross_validation <- function(fold_jobs, splits, plants, markers, is_pca_snp,
     parallel::clusterExport(cluster, ls(worker_data), envir = worker_data)
     doParallel::registerDoParallel(cluster)
   }
-  jobs <- foreach(i = seq_len(nrow(fold_jobs)), .inorder = TRUE,
+  jobs <- foreach(i = seq_len(nrow(fold_jobs)), .inorder = TRUE, #for each job, run the job 
                   .errorhandling = "pass",
                   .packages = c("dplyr", "tibble", "rrBLUP"),
                   .noexport = "run_job")
@@ -687,12 +701,14 @@ metrics <- predictions %>%
     .groups = "drop"
   )
 metrics
+#random scheme is better than the grouped_cross (predicting crosses not in the training set)
+#including PCs doesn't seem to help, but bed does 
 ```
 
 ```{r}
 fold_counts <- predictions %>%
   count(scheme, repetition, fold, model, name = "test_plants")
-fold_counts
+fold_counts #number of plants in each fold 
 ```
 
 ```{r}
